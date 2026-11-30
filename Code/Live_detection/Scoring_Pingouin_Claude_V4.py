@@ -69,6 +69,7 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+from helpers_detection import merge_close_events
 
 warnings.filterwarnings('ignore', message='No coordinate information')
 warnings.filterwarnings('ignore', message='Online software filter')
@@ -1513,8 +1514,11 @@ class ForceAnnotator:
         """Overlay optionnel (rose) : detections automatiques produites par
         detection.ipynb, exportees en <stem>_auto_presses.csv avec les
         colonnes channel, onset_absolute, offset_absolute[, rejected].
-        Purement visuel -- ne touche jamais self.annotations ni le CSV
-        sauvegarde."""
+        Les candidats rejetes sont ecartes, puis les candidats rapproches
+        (< MERGE_GAP_S, par canal) sont fusionnes comme dans les CSV
+        d'evenements exportes (merge_close_events). Purement visuel -- ne
+        touche jamais self.annotations ni le CSV sauvegarde."""
+        MERGE_GAP_S = 5.0  # meme valeur que detection.ipynb / live_detection.py
         self.auto_presses: list = []
         if not os.path.exists(self.auto_path):
             return
@@ -1522,13 +1526,19 @@ class ForceAnnotator:
             df = pd.read_csv(self.auto_path)
             if 'rejected' in df.columns:
                 df = df[~df['rejected'].astype(bool)]
+            if df.empty:
+                merged = df
+            else:
+                merged = (df.groupby('channel', group_keys=False)
+                            .apply(lambda g: merge_close_events(g, gap_s=MERGE_GAP_S))
+                            .reset_index(drop=True))
             self.auto_presses = [{
                 'channel': str(r['channel']),
                 'onset':   float(r['onset_absolute'])  - self.time_offset,
                 'offset':  float(r['offset_absolute']) - self.time_offset,
-            } for _, r in df.iterrows()]
+            } for _, r in merged.iterrows()]
             print(f"  {len(self.auto_presses)} detection(s) automatique(s) "
-                  f"chargee(s) depuis {Path(self.auto_path).name}")
+                f"(fusionnees) chargee(s) depuis {Path(self.auto_path).name}")
         except Exception as e:
             print(f"  [!] Chargement des detections automatiques echoue : {e}")
 
