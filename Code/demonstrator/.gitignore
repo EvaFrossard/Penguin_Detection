@@ -1,0 +1,3 @@
+# participant data: do not commit
+data/
+__pycache__/
