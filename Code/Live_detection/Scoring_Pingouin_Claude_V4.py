@@ -110,7 +110,7 @@ mne.set_log_level('WARNING')
 #  CONFIGURATION   ←←← C'EST ICI QUE TU MODIFIES
 # ══════════════════════════════════════════════════════════════════════════════
 
-DATA_ROOT = r"C:\Users\eva\Documents\Master\ICM\Ilo"     # racine contenant TT001, TT002, ...
+DATA_ROOT = r"C:\Users\eva\Documents\Master\ICM\Ilo\Data"     # racine contenant TT001, TT002, ...
 SUBJECT   = ""                     # vide -> demande au lancement
 FILENAME: Optional[str] = None     # None -> "<SUBJECT>.vhdr", sinon auto
 

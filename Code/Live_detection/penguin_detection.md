@@ -8,7 +8,7 @@ The same detector runs in two modes:
 Both modes call the same per-sample function (`_step_detector` in [helpers_detection.py](helpers_detection.py)), so they give identical results on the same samples.
 
 ## Data
-Every subject has five force channels: Left Thumb, Left Index+Middle, Left Ring+Pinky, Right Thumb and Right Ring+Pinky. Two of them are used: the **Response** channel and the **Reset** channel, listed per subject in `Subjects.csv` (columns `Subject`, `Response`, `Reset`).
+Every subject has five force channels: Left Thumb, Left Index+Middle, Left Ring+Pinky, Right Thumb and Right Ring+Pinky. One channel per hand is used: the **Response** channel (Response hand) and the **Reset** channel (other hand). They are selected automatically after Nap 1 (see [Channel selection](#channel-selection)). `Subjects.csv` (columns `Subject`, `Response`, `Reset`) lists the channels that were chosen by hand, and is what the selection is checked against.
 
 Offline, a channel is read directly from the raw BrainVision recording (`.vhdr`/`.eeg`/`.vmrk`) with `load_channel`. All times are in seconds from the start of the recording.
 
@@ -34,7 +34,10 @@ The trigger markers sent by the MATLAB task are read from the `.vmrk` file (`loa
 ```text
 Code/Live_detection/
   detection.ipynb               # offline detection: tuning, plots, CSV export
-  helpers_detection.py          # BrainVision readers, baseline, detector, export helpers, plots
+  scoring_comparison.ipynb      # confusion matrices of the automatic events against the manual scoring
+  parameter_grid_search.ipynb   # grid search of the detector parameters, offline and with the live channel selection
+  grid_search.py                # fast detector (numba) and metrics used by parameter_grid_search.ipynb
+  helpers_detection.py          # BrainVision readers, baseline, detector, channel selection, export helpers, plots
   live_detection.py             # live detection over RDA, writes the flag files read by MATLAB
   online_baseline.py            # sample-by-sample version of rolling_baseline (used live)
   rda_client.py                 # minimal client for BrainVision Recorder's RDA stream
@@ -47,9 +50,17 @@ Code/Live_detection/
   Scoring_Pingouin/
     Subjects.csv                # Response and Reset channel of each subject
     TT001_events.csv            # events from the manual scoring
+    TT001_Phi_events.csv        # manual scoring read by the comparison and the grid search
     TT001_auto_presses.csv      # automatic detections, all candidates (offline export)
     TT001_events_auto.csv       # automatic events, confirmed and merged (offline export)
+    TT001_events_auto_selected.csv  # same, for the channels selected after Nap 1 (offline export)
     ...
+
+<OUTPUT_DIR>/                   # Outputs/press_detector, not in git
+  parameter_grid_search.csv                 # one row per parameter set and event type
+  parameter_grid_search_confusion.png       # best parameter sets
+  parameter_grid_search_live.csv            # best parameters, channels of Subjects.csv vs selected channels
+  parameter_grid_search_confusion_live.png
 ```
 
 ## Detection algorithm
@@ -104,18 +115,59 @@ The offline values are notebook globals in [detection.ipynb](detection.ipynb). T
 
 The Reset channel uses `FLOOR_MIN + 100` to reduce false positives: in the notebook this is the `incr` added to the second channel of `channels_of_interest`.
 
+## Channel selection
+The Response hand is given (`--response R|L` live, the hand of the Response channel in `Subjects.csv` offline), and the other hand gives the Reset. For each hand the channel to use is chosen from its presses:
+- **Until Nap 1 ends**, all five force channels are detected. The Response hand uses the Response parameters and the other hand the Reset parameters. Live, nothing is sent to MATLAB in this period.
+- **Nap 1 ends** when the 3rd *real session* ends, i.e. at its closing end probe (`SELECT_AFTER_SESSION`). A real session is a START..END span of at least 60 s (`MIN_SESSION_S`, `RealSessions`). The calibration burst at the start of every recording and short restarts are shorter, so the real sessions are, in order: test, Wake1, Nap1, Nap2, Wake2.
+- **The choice** (`select_channels`): for each hand, the channel with the most confirmed presses in Wake1 and Nap1 (`COUNT_SESSIONS`; the test session is not counted). Presses less than 5 s apart count once (`merged_presses`), so one squeeze is not counted twice. A tie goes to the channel whose counted presses have the higher median peak (each press group is represented by its largest peak), and if that is equal too (e.g. no press at all) to the channel listed first in `FORCE_CHANNELS`.
+- **After the choice** only the two selected channels are detected. Only their presses are saved, and live only their presses increment the flag files (Nap 2 and Wake 2).
+
+The channels are independent of each other (own baseline, floor and state), so offline the detector can run on all five channels over the whole recording and keep the selected ones afterwards. The result is identical to running live.
+
 ## Offline workflow ([detection.ipynb](detection.ipynb))
 1. Set `DATA_ROOT`, `SUBJECT`, `CHANNEL` and the parameters.
 2. Load the channel, the session starts and the exclusion windows, then compute the baseline.
 3. Run `detect_presses` and check the result with `plot_channel`. It draws the signal, baseline, thresholds and automatic presses (green = accepted, grey = rejected), and optionally the manual presses.
 4. "Create csv": run the detector on both channels of interest of `SUBJECT` (from `Subjects.csv`) and write the outputs below.
 5. Remove the events detected before the first session start (`pre-session`) from `{SUBJECT}_events_auto.csv`.
+6. "Channel selection": run the detector on the five force channels, select one per hand (`select_channels`), compare with `Subjects.csv`, and write `{SUBJECT}_events_auto_selected.csv`.
 
 ### Outputs
 Both CSVs are written to `<DATA_ROOT>/Scoring_Pingouin/`, where [Scoring_Pingouin_Claude_V4.py](Scoring_Pingouin_Claude_V4.py) reads them:
 
 - **`{SUBJECT}_auto_presses.csv`**: one row per candidate press (confirmed and rejected) on both channels. Columns `channel`, `onset_absolute`, `offset_absolute`, `peak_amp`, `rejected`. Shown as the pink "AUTO" overlay in the GUI (key `d` / button `[3] AUTO`).
 - **`{SUBJECT}_events_auto.csv`**: confirmed presses only. Presses whose onset is at most 5 s after the previous one are merged by `merge_close_events` into one event, from the first onset to the last offset (repeated triggers of one squeeze). Columns `subject`, `session` (`Session N` as in the manual export, from `label_sessions`), `event` (`Response`/`Reset`), `channel`, `onset_s`, `offset_s`, `duration_s`. Same format as the manual `{SUBJECT}_events.csv`, so the two can be compared.
+- **`{SUBJECT}_events_auto_selected.csv`**: same columns as `{SUBJECT}_events_auto.csv`, but only the presses of the two selected channels (see [Channel selection](#channel-selection)), instead of the channels listed in `Subjects.csv`.
+
+## Evaluation against the manual scoring
+Two notebooks compare the automatic events with the manual scoring (`{SUBJECT}_Phi_events.csv`, the scored events only, not their mirrors). The rules are the same in both:
+- An automatic and a manual event are the same press when they have the same type (Response or Reset) and their onsets are less than 1 s apart. The pairing is one-to-one and minimises the total onset difference (`linear_sum_assignment`).
+- Only sessions 3 and later count.
+- **TP** = found by both, **FP** = detected but not scored by hand, **FN** = scored by hand but missed. There are no true negatives (a non-event is not counted), so the bottom-right cell of the matrices is empty and **accuracy = TP / (TP + FP + FN)**. recall = TP / (TP + FN), precision = TP / (TP + FP), F1 = 2 TP / (2 TP + FP + FN). Accuracy and F1 always rank parameter sets the same way.
+
+### [scoring_comparison.ipynb](scoring_comparison.ipynb)
+Two 2 × 2 matrices (Response, Reset) for the offline detection (`{SUBJECT}_events_auto.csv`, channels of `Subjects.csv`) and for the live pipeline (`{SUBJECT}_events_auto_selected.csv`, channels selected after Nap 1), plus a per-subject table of the channel chosen by hand against the channel selected. Pooled over the subjects, the channel selection changes recall and precision very little. TT010 is included, but its marker file lacks Wake1 and Nap1, so its selection is not valid; the notebook has a version without it.
+
+### [parameter_grid_search.ipynb](parameter_grid_search.ipynb)
+Runs the offline detector on the Response and Reset channel of every subject for every combination of a parameter grid (`PARAM_GRID`, 324 sets: `k_high`, `k_low`, `floor_max`, `min_duration_s`, `max_duration_s`; the other parameters stay at their value in the table above). The Reset channel uses `floor_min + 100`.
+- `parameter_grid_search.csv`: one row per parameter set and event type, with the parameters, accuracy, recall, precision, F1, TP, FP, FN (pooled over the subjects).
+- The confusion matrices of the best accuracy, best recall and best F1 per event type (`parameter_grid_search_confusion.png`).
+- **Live version**: with the best-accuracy parameters of each event type, all five channels are detected, the channels are selected as live (`select_channels`), and only they are compared with the manual scoring, next to the channels of `Subjects.csv` for the same subjects (`parameter_grid_search_live.csv`, `parameter_grid_search_confusion_live.png`). TT010 is left out, for the reason above.
+
+The code is in [grid_search.py](grid_search.py). Its detector is `_step_detector` over whole arrays, compiled with numba when it is installed: the full grid takes about 7 minutes instead of about 1.7 hours, and the presses are identical to `detect_presses` (`check_fast_detector`). numba is optional; without it the notebook uses `detect_presses` and is slow. `pip install numba` in the notebook environment enables it.
+
+Results (all subjects, TT010 included):
+
+| Event | Parameters | Recall | F1 | TP / FP / FN |
+|---|---|---|---|---|
+| Response | current (table above) | – | 0.968 | – |
+| Response | best accuracy and F1: `k_high` 21, `k_low` 3, `floor_max` 100, `min_duration_s` 0.10, `max_duration_s` 3.5 | 0.983 | 0.979 | 1628 / 41 / 29 |
+| Reset | current (table above, `floor_min` 110) | – | 0.926 | – |
+| Reset | best accuracy and F1: `k_high` 28, `k_low` 3, `floor_max` 100, `min_duration_s` 0.10, `max_duration_s` 2.5 | 0.920 | 0.932 | 700 / 41 / 61 |
+
+- The best sets have the smallest value of the grid for `k_low`, `floor_max` and `min_duration_s`, so the grid should be extended toward smaller values before adopting them. The gain over the current parameters is small (about 0.01 of F1 for Response, 0.006 for Reset). The parameters in the table above have not been changed.
+- With the best parameters, the live channel selection costs about 0.003 of F1 for Response (0.979 → 0.976) and 0.004 for Reset (0.931 → 0.927), on the subjects without TT010.
+- The saved `TT001_events_auto.csv` contains 4 Reset events that the current parameters do not reproduce, so it was probably exported with older settings.
 
 ## Live detection
 ```text
@@ -128,12 +180,19 @@ BrainVision Recorder --RDA (TCP 51244)--> live_detection.py --resp_flag.txt / re
 
 1. **Reading the stream** ([rda_client.py](rda_client.py)): it connects to Recorder's RDA server (32-bit float stream, port 51244). It receives the channel list and sampling rate (START), then blocks of samples with the markers that fall inside them (DATA). 
 2. **Following the session** (`SessionTracker`): it applies the rules of `load_session_starts` and `load_exclusion_intervals` to the markers as they arrive. For each sample it knows whether a new session starts there and whether detection is suppressed.
-3. **Detecting** (`ChannelDetector`, one per channel):
+3. **Detecting** (`ChannelDetector`, one per channel; all five force channels until Nap 1 ends, then the two selected ones):
    - `RollingBaseline` ([online_baseline.py](online_baseline.py)) computes the same rolling median and MAD as `rolling_baseline`, one sample at a time.
    - `_step_detector` is then called with the same parameters as offline.
 4. **Merging**: a confirmed press whose onset is at most 5 s after the previous confirmed press on the same channel is merged into it. It is logged but not sent again. This matches `merge_close_events` in `{SUBJECT}_events_auto.csv`.
-5. **Sending to MATLAB** (`FlagCounter`): each new press increments a counter in `<flag-dir>/resp_flag.txt` or `<flag-dir>/reset_flag.txt`. The file is written atomically (temporary file + rename), and the write is retried if MATLAB has the file open. The counter carries on from the value already in the file, because MATLAB only reacts to increases.
-6. **Logging**: every press (including rejected and merged ones) and every marker is written to `<log-dir>/live_presses_<date_time>.csv` and `live_markers_<date_time>.csv`, whatever MATLAB does with them.
+5. **Selecting the channels** (`ChannelSelection`): until Nap 1 ends, the merged presses of every channel are only counted. When `SessionTracker` reports that the 3rd real session has ended, `select_channels` keeps one channel per hand, the detectors of the other channels are dropped, and the table of counts is printed. See [Channel selection](#channel-selection). If a Recorder restart (STOP, then START) happens after the selection, the same channels are kept.
+6. **Sending to MATLAB** (`FlagCounter`): once the channels are selected, each new press increments a counter in `<flag-dir>/resp_flag.txt` or `<flag-dir>/reset_flag.txt`. Before that, nothing is sent. The file is written atomically (temporary file + rename), and the write is retried if MATLAB has the file open. The counter carries on from the value already in the file, because MATLAB only reacts to increases.
+7. **Logging** (in `<log-dir>`, whatever MATLAB does with the presses):
+   - `live_markers_<date_time>.csv`: every marker.
+   - `live_presses_<date_time>.csv`: every press (including rejected and merged ones) of the selected channels. The presses of the selected channels before the selection are added to it when the selection is made.
+   - `live_presses_preselection_<date_time>.csv`: every press of all five channels before the selection, written as they happen.
+   - `live_selection_<date_time>.csv`: the number of presses of each channel counted for the selection, and which channels were selected.
+
+   With pinned channels (below), only the first two files are written.
 
 On the MATLAB side, the monitoring loop reads both flag files about every 50 ms. Every increase counts as one Response or Reset button press, exactly like the `R`/`E` keys: it updates the streak counters, resets the 90 s no-response timer, and sends trigger 10 or 11 to the EEG. Counts that arrive before a session starts, during a pause, or during a probe are ignored.
 
@@ -142,13 +201,13 @@ Python ≥ 3.7 (the code uses `dataclasses`, added in 3.7) with `numpy`, `pandas
 
 ### Usage
 ```text
-py -3.11 live_detection.py --subject TT013                                    # channels from Subjects.csv
-py -3.11 live_detection.py --resp-channel "Left Thumb" --reset-channel "Right Thumb"
+py -3.11 live_detection.py --response R                                       # Response hand: right; channels selected after Nap 1
+py -3.11 live_detection.py --resp-channel "Left Thumb" --reset-channel "Right Thumb"   # channels pinned, no selection
 ```
 | Option | Default |
 |---|---|
-| `--subject` | Looks up the Response/Reset channels in `--subjects-csv` (default `Scoring_Pingouin/Subjects.csv` next to the script) |
-| `--resp-channel`, `--reset-channel` | Override the channels from `Subjects.csv` |
+| `--response` | `R` or `L`: the Response hand (the other hand gives the Reset). Required unless the channels are pinned |
+| `--resp-channel`, `--reset-channel` | Pin both channels (one per hand): no selection, and the flags are active from the start. Use this if the script or Recorder had to be restarted after Nap 1, because the selection is not saved |
 | `--host`, `--port` | `localhost`, `51244` (PC running Recorder) |
 | `--flag-dir` | `C:\Users\MATLAB.PSL5216024\Documents\TickToz_IloSara\live_detect` (must match `respFlagPath`/`resetFlagPath` in MATLAB) |
 | `--log-dir` | `<flag-dir>/logs` |
@@ -159,7 +218,7 @@ Before the experiment:
 3. Then start the MATLAB task. `Ctrl+C` stops the script.
 
 ### Live vs offline
-From the first session start after the script connects, the live presses are identical to the offline ones computed on the same recording. The only differences are outside the sessions, where nothing is counted anyway:
+From the first session start after the script connects, the live presses are identical to the offline ones computed on the same recording, and so is the channel selection. The only differences are outside the sessions, where nothing is counted anyway:
 - After the last session-end marker, live detection stays off until the next session start. Offline, a gap that is never closed is not excluded.
 - A probe left open by a session start or end stays excluded live until then. Offline it is dropped. This only happens during the trigger test, which is already between sessions.
 
@@ -168,5 +227,5 @@ A press is only known once it has ended (the signal is back below `lo`) and has 
 
 ### Order of operations
 1. Enable RDA in BrainVision Recorder (Configurations -> Pewferences -> Remote Data Access) and start monitoring
-2. Start `live_detection.py` with the command above. The terminal should confirm RDA connection and show the response and reset channels.
+2. Start `live_detection.py` with the command above. The terminal should confirm RDA connection and show that it detects all five force channels. When Nap 1 ends it prints the number of presses per channel and the channels that are kept.
 3. Start `script_TickToz_Eva.m` and run the trigger test or the session as usual.

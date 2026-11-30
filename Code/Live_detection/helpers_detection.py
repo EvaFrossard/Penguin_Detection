@@ -1,5 +1,5 @@
 from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 import math
 import numpy as np
 import pandas as pd
@@ -364,6 +364,95 @@ def detect_presses(t, x, med, sigma, k_high=5.0, k_low=2.5, min_duration_s=0.08,
     return presses, floor
 
 
+def detect_channel(vhdr_path: Path, channel: str, params: DetectorParams, baseline_window_s: float,
+                   session_starts=None, exclusion_intervals=None):
+    """Offline detection on one channel of a recording. Returns the list of presses (see detect_presses)."""
+    t, x, fs = load_channel(vhdr_path, channel)
+    med, sigma = rolling_baseline(x, fs, baseline_window_s, t=t, session_starts=session_starts)
+    presses, _ = detect_presses(t, x, med, sigma, **asdict(params), session_starts=session_starts,
+                                exclusion_intervals=exclusion_intervals)
+    return presses
+
+
+########################################################################################################################
+# CHANNEL SELECTION
+########################################################################################################################
+# Every subject has the same five force channels, but uses only one per hand. During Wake1 and Nap1 all of them are
+# detected, and when Nap1 ends the one of each hand with the most presses is kept for the rest of the experiment.
+# RealSessions, merged_presses and select_channels are shared by the offline notebook and live_detection.py.
+
+FORCE_CHANNELS = ("Left Thumb", "Left Index+Middle", "Left Ring+Pinky", "Right Thumb", "Right Ring+Pinky")  # last tie-break
+MIN_SESSION_S = 60.0      # a START..END span shorter than this is the calibration burst or a restart, not a session
+SELECT_AFTER_SESSION = 3  # real sessions in order: test, Wake1, Nap1, Nap2, Wake2 -> the choice is made when the 3rd ends
+COUNT_SESSIONS = (2, 3)   # the presses of Wake1 and Nap1 decide (the test session is not counted)
+
+
+def hand_of(channel: str) -> str:
+    """'Left' or 'Right', from a channel name such as 'Left Thumb'."""
+    return channel.split()[0]
+
+
+class RealSessions:
+    """Follows the session markers one at a time (so it works live) and keeps the (start, end) of every real session,
+    i.e. every START..END span lasting at least `min_duration_s`. START markers closer than `min_gap_s` to the previous
+    one are repeats (MATLAB sends the start trigger twice), as in load_session_starts."""
+
+    def __init__(self, min_duration_s: float = MIN_SESSION_S, min_gap_s: float = 5.0):
+        self.min_duration_s, self.min_gap_s = min_duration_s, min_gap_s
+        self.windows = []
+        self._start = self._last_start = None
+
+    def on_marker(self, code: int, t: float):
+        """Returns the number (1-based) of the real session this marker just ended, otherwise None."""
+        if code == SESSION_START_CODE:
+            if self._last_start is None or t - self._last_start >= self.min_gap_s:
+                self._start = self._last_start = t
+        elif code == SESSION_END_CODE and self._start is not None:
+            start, self._start = self._start, None
+            if t - start >= self.min_duration_s:
+                self.windows.append((start, t))
+                return len(self.windows)
+        return None
+
+
+def real_session_windows(events, **kwargs):
+    """(start, end) of every real session of a recording, from the (code, time_s) list of load_events."""
+    sessions = RealSessions(**kwargs)
+    for code, t in events:
+        sessions.on_marker(code, t)
+    return sessions.windows
+
+
+def merged_presses(presses, gap_s: float = 5.0):
+    """(onset, peak) of every group of confirmed presses less than `gap_s` apart -- the same grouping as
+    merge_close_events and as the live flag counter, so each squeeze counts once. The onset is the one of the first
+    press of the group, the peak the largest of the group."""
+    groups, prev = [], None
+    for p in sorted((p for p in presses if not p["rejected"]), key=lambda p: p["onset_t"]):
+        if prev is None or p["onset_t"] - prev > gap_s:
+            groups.append((p["onset_t"], p["peak_amp"]))
+        else:
+            groups[-1] = (groups[-1][0], max(groups[-1][1], p["peak_amp"]))
+        prev = p["onset_t"]
+    return groups
+
+
+def select_channels(groups_by_channel, windows, count_sessions=COUNT_SESSIONS):
+    """For each hand, the channel with the most presses inside the counted real sessions. A tie goes to the channel
+    whose counted presses have the higher median peak, and if that is equal too (e.g. no press at all) to the channel
+    listed first in FORCE_CHANNELS. `groups_by_channel` maps channel -> merged_presses; `windows` is the list of real
+    sessions. Returns (selected, counts): {hand: channel} and {channel: number of counted presses}."""
+    counted = [windows[k - 1] for k in count_sessions if k <= len(windows)]
+    peaks = {ch: [peak for t, peak in groups if any(a <= t <= b for a, b in counted)]
+             for ch, groups in groups_by_channel.items()}
+    score = {ch: (len(p), float(np.median(p)) if p else 0.0) for ch, p in peaks.items()}
+    selected = {}
+    for ch in FORCE_CHANNELS:
+        if ch in score and (hand_of(ch) not in selected or score[ch] > score[selected[hand_of(ch)]]):
+            selected[hand_of(ch)] = ch
+    return selected, {ch: n for ch, (n, _) in score.items()}
+
+
 ########################################################################################################################
 # EVENT TABLE EXPORT
 ########################################################################################################################
@@ -395,6 +484,27 @@ def merge_close_events(df: pd.DataFrame, gap_s: float = 4.0,
     agg[onset_col] = "first"
     agg[offset_col] = "last"
     return df.groupby(group).agg(agg).reset_index(drop=True)[df.columns]
+
+
+def selected_events_table(subject, presses_by_channel, selected, response_hand, session_starts, merge_gap_s: float = 5.0):
+    """Events of the selected channels only (see select_channels): confirmed presses, close re-triggers merged
+    (merge_close_events), labelled Response for the Response hand and Reset for the other. Same columns as
+    {subject}_events_auto.csv. `presses_by_channel` maps channel -> presses of detect_channel."""
+    columns = ["channel", "onset_absolute", "offset_absolute", "peak_amp", "rejected"]
+    parts = []
+    for ch in selected.values():
+        df = pd.DataFrame([(ch, p["onset_t"], p["offset_t"], p["peak_amp"], p["rejected"])
+                           for p in presses_by_channel[ch]], columns=columns)
+        merged = merge_close_events(df[~df["rejected"]], gap_s=merge_gap_s)
+        merged["event"] = "Response" if hand_of(ch) == response_hand else "Reset"
+        parts.append(merged)
+    df = pd.concat(parts, ignore_index=True).sort_values("onset_absolute").reset_index(drop=True)
+    df["subject"] = subject
+    df["session"] = label_sessions(df["onset_absolute"], session_starts)
+    df["onset_s"] = df["onset_absolute"].round(4)
+    df["offset_s"] = df["offset_absolute"].round(4)
+    df["duration_s"] = (df["offset_s"] - df["onset_s"]).round(4)
+    return df[["subject", "session", "event", "channel", "onset_s", "offset_s", "duration_s"]]
 
 
 ########################################################################################################################
