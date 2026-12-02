@@ -207,7 +207,8 @@ for sessIdx = startSession:totalSessions
     logDir      = fullfile(sessFolder, 'logs');
     dataDir     = fullfile(sessFolder, 'data');
     audioRecDir = fullfile(sessFolder, 'audio_recordings');
-    for d = {sessFolder, logDir, dataDir, audioRecDir}
+    autoDir     = fullfile(sessFolder, 'auto_detections');
+    for d = {sessFolder, logDir, dataDir, audioRecDir, autoDir}
         if ~exist(d{1},'dir'), mkdir(d{1}); end
     end
 
@@ -217,6 +218,11 @@ for sessIdx = startSession:totalSessions
     dataPath = fullfile(dataDir, sprintf('sub%s_%s_data_%s.csv', subID, sessName, ts));
     fidLog  = fopen(logPath,  'w');
     fidData = fopen(dataPath, 'w');
+    autoPath = fullfile(autoDir, sprintf('sub%s_%s_auto_%s.csv', subID, sessName, ts));
+    fidAuto = fopen(autoPath, 'w');   % automatic detections received from live_detection.py
+    fprintf(fidAuto, ['SubjectID,SessionIdx,SessionType,EventN,EventType,' ...
+        'WallTime,Session_s,ConsecResp,ConsecReset,' ...
+        'RespThreshold,ResetThreshold,ProbeCount\n']);
     fprintf(fidLog,  'WallTime,Session_s,Event,Details\n');
     fprintf(fidData, ['SubjectID,SessionIdx,SessionType,EventN,EventType,' ...
         'WallTime,Session_s,ConsecResp,ConsecReset,' ...
@@ -227,7 +233,7 @@ for sessIdx = startSession:totalSessions
         ans_ = questdlg(sprintf('Start Session %d  (%s)?', sessIdx, sessName), ...
             'Next Session','Start','Cancel','Start');
         if strcmp(ans_,'Cancel')
-            fclose(fidLog); fclose(fidData);
+            fclose(fidLog); fclose(fidData); fclose(fidAuto);
             fprintf('Experiment cancelled.\n');
             break
         end
@@ -433,12 +439,18 @@ for sessIdx = startSession:totalSessions
         %% -- Live detection flags --
         newResp = readFlagCounter(respFlagPath);   % returns 0 if file missing/unreadable
         if newResp > lastRespFlagSeen
+            for k = lastRespFlagSeen+1:newResp
+                writeAuto(fidAuto, subID, sessIdx, sessType, k, 'AUTO_RESPONSE', el_s, cnt, probeCount);
+            end
             setappdata(hFig,'resp', getappdata(hFig,'resp') + (newResp - lastRespFlagSeen));
             setappdata(hFig,'resp_auto', getappdata(hFig,'resp_auto') + (newResp - lastRespFlagSeen));
             lastRespFlagSeen = newResp;
         end
         newReset = readFlagCounter(resetFlagPath);
         if newReset > lastResetFlagSeen
+            for k = lastResetFlagSeen+1:newReset
+                writeAuto(fidAuto, subID, sessIdx, sessType, k, 'AUTO_RESET', el_s, cnt, probeCount);
+            end
             setappdata(hFig,'reset_evt', getappdata(hFig,'reset_evt') + (newReset - lastResetFlagSeen));
             setappdata(hFig,'reset_auto', getappdata(hFig,'reset_auto') + (newReset - lastResetFlagSeen));
             lastResetFlagSeen = newReset;
@@ -446,8 +458,9 @@ for sessIdx = startSession:totalSessions
 
         newAct = readFlagCounter(activityFlagPath);   % automatic press on any channel (before the channel selection)
         if newAct > lastActFlagSeen
-            writeLog(fidLog, el_s, 'AUTO_ACTIVITY', ...
-                sprintf('%d press(es), no-response timer reset', newAct - lastActFlagSeen));
+            for k = lastActFlagSeen+1:newAct
+                writeAuto(fidAuto, subID, sessIdx, sessType, k, 'AUTO_ACTIVITY', el_s, cnt, probeCount);
+            end
             lastActFlagSeen = newAct;
             lastBtnTic = tic(); pausedSinceBtnS = 0;   % only the no-response timer: no streak, no trigger, no IRT
         end
@@ -721,6 +734,7 @@ for sessIdx = startSession:totalSessions
 
     fclose(fidLog);
     fclose(fidData);
+    fclose(fidAuto);
     if isvalid(hFig)
         set(hFig,'CloseRequestFcn','closereq');
         close(hFig);
@@ -1033,6 +1047,17 @@ end
 function writeLog(fid, t, evt, det)
     fprintf(fid, '%s,%.1f,%s,%s\n', datestr(now,'HH:MM:SS'), t, evt, det);
     fprintf('[%s | %s]  %-26s  %s\n', datestr(now,'HH:MM:SS'), fmtTime(t), evt, det);
+end
+
+% -----------------------------------------------------------------
+function writeAuto(fid, subID, sessIdx, sessType, flagCount, evtType, t, cnt, probeN)
+% Same 12 columns as writeData. EventN = value of the flag counter (resp / reset / activity) for this detection.
+% WallTime has the date and milliseconds, like the wall_time column of live_presses_*.csv.
+    fprintf(fid, '%s,%d,%s,%d,%s,%s,%.1f,%d,%d,%d,%d,%d\n', ...
+        subID, sessIdx, sessType, flagCount, evtType, ...
+        datestr(now,'yyyy-mm-ddTHH:MM:SS.FFF'), t, ...
+        cnt.consec_resp, cnt.consec_reset, ...
+        cnt.resp_threshold, cnt.reset_threshold, probeN);
 end
 
 % -----------------------------------------------------------------
