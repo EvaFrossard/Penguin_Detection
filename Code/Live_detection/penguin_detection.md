@@ -3,7 +3,7 @@ The aim of this project is to detect, in real time, the presses on a "penguin" f
 
 The same detector runs in two modes:
 - **Offline** ([detection.ipynb](detection.ipynb)): on a full BrainVision recording, to tune the parameters and to export the automatic events for comparison with the manual scoring.
-- **Live** ([live_detection.py](live_detection.py)): on the stream sent by BrainVision Recorder during the experiment. Every detected press is passed to the MATLAB task ([script_TickToz_Eva.m](script_TickToz_Eva.m)) as a Response or Reset button press.
+- **Live** ([live_detection.py](live_detection.py)): on the stream sent by BrainVision Recorder during the experiment. The detections are passed to the MATLAB task ([script_TickToz_Eva_new_GUI.m](script_TickToz_Eva_new_GUI.m)): after the channel selection every press is a Response or Reset button press; before it (test, Wake 1, Nap 1) a press on any channel only restarts the no-response timer.
 
 Both modes call the same per-sample function (`_step_detector` in [helpers_detection.py](helpers_detection.py)), so they give identical results on the same samples.
 
@@ -41,7 +41,8 @@ Code/Live_detection/
   live_detection.py             # live detection over RDA, writes the flag files read by MATLAB
   online_baseline.py            # sample-by-sample version of rolling_baseline (used live)
   rda_client.py                 # minimal client for BrainVision Recorder's RDA stream
-  script_TickToz_Eva.m          # MATLAB time-production task, reads the flag files
+  script_TickToz_Eva_new_GUI.m  # MATLAB time-production task: reads the flag files of live_detect/sub<ID>/, writes auto_detections/
+  script_TickToz_Eva.m          # earlier version of the task: reads resp_flag.txt / reset_flag.txt directly in live_detect/ (no subject folder, no activity flag), not compatible with live_detection.py --subject
   Scoring_Pingouin_Claude_V4.py # Ilona's GUI to visualise the channels and the events
   penguin_detection.md
 
@@ -117,7 +118,7 @@ The Reset channel uses `FLOOR_MIN + 100` to reduce false positives: in the noteb
 
 ## Channel selection
 The Response hand is given (`--response R|L` live, the hand of the Response channel in `Subjects.csv` offline), and the other hand gives the Reset. For each hand the channel to use is chosen from its presses:
-- **Until Nap 1 ends**, all five force channels are detected. The Response hand uses the Response parameters and the other hand the Reset parameters. Live, nothing is sent to MATLAB in this period.
+- **Until Nap 1 ends**, all five force channels are detected. The Response hand uses the Response parameters and the other hand the Reset parameters. Live, no Response or Reset is sent to MATLAB in this period; every confirmed press on any of the five channels only increments the activity flag, which restarts MATLAB's no-response timer (see [Live detection](#live-detection)).
 - **Nap 1 ends** when the 3rd *real session* ends, i.e. at its closing end probe (`SELECT_AFTER_SESSION`). A real session is a START..END span of at least 60 s (`MIN_SESSION_S`, `RealSessions`). The calibration burst at the start of every recording and short restarts are shorter, so the real sessions are, in order: test, Wake1, Nap1, Nap2, Wake2.
 - **The choice** (`select_channels`): for each hand, the channel with the most confirmed presses in Wake1 and Nap1 (`COUNT_SESSIONS`; the test session is not counted). Presses less than 5 s apart count once (`merged_presses`), so one squeeze is not counted twice. A tie goes to the channel whose counted presses have the higher median peak (each press group is represented by its largest peak), and if that is equal too (e.g. no press at all) to the channel listed first in `FORCE_CHANNELS`.
 - **After the choice** only the two selected channels are detected. Only their presses are saved, and live only their presses increment the flag files (Nap 2 and Wake 2).
@@ -171,9 +172,9 @@ Results (all subjects, TT010 included):
 
 ## Live detection
 ```text
-BrainVision Recorder --RDA (TCP 51244)--> live_detection.py --resp_flag.txt / reset_flag.txt--> script_TickToz_Eva.m
-        ^                                                                                              |
-        +----------------------------- trigger box (COM3): S10 / S11 for every press ------------------+
+BrainVision Recorder --RDA (TCP 51244)--> live_detection.py --flag files in live_detect/sub<ID>/--> script_TickToz_Eva_new_GUI.m
+        ^                                                                                                         |
+        +--------------------- trigger box (COM3): S10 / S11 for every Response / Reset ------------------------+
 ```
 
 [live_detection.py](live_detection.py) runs on the recording PC next to Recorder and MATLAB:
@@ -183,39 +184,49 @@ BrainVision Recorder --RDA (TCP 51244)--> live_detection.py --resp_flag.txt / re
 3. **Detecting** (`ChannelDetector`, one per channel; all five force channels until Nap 1 ends, then the two selected ones):
    - `RollingBaseline` ([online_baseline.py](online_baseline.py)) computes the same rolling median and MAD as `rolling_baseline`, one sample at a time.
    - `_step_detector` is then called with the same parameters as offline.
+   - A candidate that falls below `lo` before `MIN_DURATION` is printed as `Flagged: TOO SHORT` (console only, nothing is counted or sent). A press longer than `MAX_DURATION` is printed as `Flagged: TOO LONG` and saved in `live_presses_*.csv` with `rejected=True`. The too-short event is carried by `DetectorState.discard`, which never influences the detection, so offline and live results stay identical.
 4. **Merging**: a confirmed press whose onset is at most 5 s after the previous confirmed press on the same channel is merged into it. It is logged but not sent again. This matches `merge_close_events` in `{SUBJECT}_events_auto.csv`.
 5. **Selecting the channels** (`ChannelSelection`): until Nap 1 ends, the merged presses of every channel are only counted. When `SessionTracker` reports that the 3rd real session has ended, `select_channels` keeps one channel per hand, the detectors of the other channels are dropped, and the table of counts is printed. See [Channel selection](#channel-selection). If a Recorder restart (STOP, then START) happens after the selection, the same channels are kept.
-6. **Sending to MATLAB** (`FlagCounter`): once the channels are selected, each new press increments a counter in `<flag-dir>/resp_flag.txt` or `<flag-dir>/reset_flag.txt`. Before that, nothing is sent. The file is written atomically (temporary file + rename), and the write is retried if MATLAB has the file open. The counter carries on from the value already in the file, because MATLAB only reacts to increases.
-7. **Logging** (in `<log-dir>`, whatever MATLAB does with the presses):
-   - `live_markers_<date_time>.csv`: every marker.
-   - `live_presses_<date_time>.csv`: every press (including rejected and merged ones) of the selected channels. The presses of the selected channels before the selection are added to it when the selection is made.
-   - `live_presses_preselection_<date_time>.csv`: every press of all five channels before the selection, written as they happen.
-   - `live_selection_<date_time>.csv`: the number of presses of each channel counted for the selection, and which channels were selected.
+6. **Sending to MATLAB** (`FlagCounter`), in `<flag-dir>/sub<ID>/`. Each flag file holds one counter that MATLAB reads; MATLAB only reacts to increases:
+   - `resp_flag.txt` / `reset_flag.txt`: once the channels are selected (or from the start with pinned channels), each new press that is not merged increments the counter of its event.
+   - `activity_flag.txt`: before the selection, each confirmed press (not rejected, merged ones included) on any of the five channels increments it. MATLAB only restarts its no-response timer: no streak, no trigger 10/11, no data row. It is not used after the selection or with pinned channels.
+
+   The files are written atomically (temporary file + rename), and the write is retried if MATLAB has the file open. The counters carry on from the value already in the file. The `sub<ID>` folder means a new subject starts at zero.
+7. **Logging** (in `<log-dir>`, default `<flag-dir>/sub<ID>/logs`, whatever MATLAB does with the presses; every file name contains `sub<ID>`):
+   - `live_markers_sub<ID>_<date_time>.csv`: every marker.
+   - `live_presses_sub<ID>_<date_time>.csv`: every press (including rejected and merged ones) of the selected channels. The presses of the selected channels before the selection are added to it when the selection is made.
+   - `live_presses_preselection_sub<ID>_<date_time>.csv`: every press of all five channels before the selection, written as they happen.
+   - `live_selection_sub<ID>_<date_time>.csv`: the number of presses of each channel counted for the selection, and which channels were selected.
 
    With pinned channels (below), only the first two files are written.
 
-On the MATLAB side, the monitoring loop reads both flag files about every 50 ms. Every increase counts as one Response or Reset button press, exactly like the `R`/`E` keys: it updates the streak counters, resets the 90 s no-response timer, and sends trigger 10 or 11 to the EEG. Counts that arrive before a session starts, during a pause, or during a probe are ignored.
+On the MATLAB side, the monitoring loop reads the three flag files about every 50 ms (`live_detect\sub<ID>\`, built from the subject ID typed in MATLAB, which must be the `--subject` of the Python script):
+- **Response / Reset flags**: every increase counts as one Response or Reset button press, exactly like the `R`/`E` keys: it updates the streak counters, resets the 90 s no-response timer, and sends trigger 10 or 11 to the EEG. In Nap 2 this also feeds the streak probes.
+- **Activity flag**: every increase only resets the 90 s no-response timer.
+- Counts that arrive before a session starts, during a pause, or during a probe are ignored.
+- Each increase is also saved, one row per press, in `data/sub<ID>/<session>/auto_detections/sub<ID>_<session>_auto_<date_time>.csv`, with the same 12 columns as the data file (`EventType` is `AUTO_RESPONSE`, `AUTO_RESET` or `AUTO_ACTIVITY`, `EventN` is the value of the flag counter, `WallTime` has the date and milliseconds). The Response / Reset lines of the log and data files do not say whether they came from the keyboard or from Python, this file does. The window also shows the session time of the latest automatic Response and Reset (`Auto:` labels, not saved).
 
 ### Requirements
-Python ≥ 3.7 (the code uses `dataclasses`, added in 3.7) with `numpy`, `pandas` and `matplotlib` installed under that same interpreter. The recording PC may have an older Python registered as the default `python` — check with `python --version` first; if it's below 3.7, use `py -3.11` (or whichever 3.7+ version is installed) explicitly, and install the three packages under that interpreter too.
+Python ≥ 3.7 (the code uses `dataclasses`, added in 3.7) with `numpy`, `pandas` and `matplotlib` installed under that same interpreter. The recording PC may have an older Python registered as the default `python` — check with `python --version` first; if it's below 3.7, use `py -3.11` (or whichever 3.7+ version is installed) explicitly, and install the three packages under that interpreter too. If `py` is not recognised, use the full path of a suitable `python.exe` instead (in PowerShell: `& "C:\path\to\python.exe" live_detection.py ...`).
 
 ### Usage
 ```text
-py -3.11 live_detection.py --response R                                       # Response hand: right; channels selected after Nap 1
-py -3.11 live_detection.py --resp-channel "Left Thumb" --reset-channel "Right Thumb"   # channels pinned, no selection
+py -3.11 live_detection.py --subject TT015 --response R                                       # Response hand: right; channels selected after Nap 1
+py -3.11 live_detection.py --subject TT015 --resp-channel "Left Thumb" --reset-channel "Right Thumb"   # channels pinned, no selection
 ```
 | Option | Default |
 |---|---|
+| `--subject` | Required. The subject ID exactly as typed in MATLAB (letters, digits, `_` and `-`). Flag files and logs go to `<flag-dir>/sub<ID>/` and every file name contains `sub<ID>` |
 | `--response` | `R` or `L`: the Response hand (the other hand gives the Reset). Required unless the channels are pinned |
 | `--resp-channel`, `--reset-channel` | Pin both channels (one per hand): no selection, and the flags are active from the start. Use this if the script or Recorder had to be restarted after Nap 1, because the selection is not saved |
 | `--host`, `--port` | `localhost`, `51244` (PC running Recorder) |
-| `--flag-dir` | `C:\Users\MATLAB.PSL5216024\Documents\TickToz_IloSara\live_detect` (must match `respFlagPath`/`resetFlagPath` in MATLAB) |
-| `--log-dir` | `<flag-dir>/logs` |
+| `--flag-dir` | `C:\Users\MATLAB.PSL5216024\Documents\TickToz_IloSara\live_detect`: the `live_detect` folder under `main_path` in MATLAB (the `sub<ID>` folder is added automatically) |
+| `--log-dir` | `<flag-dir>/sub<ID>/logs` (if given, `sub<ID>` is added to it too) |
 
 Before the experiment:
 1. Enable RDA in Recorder (Configuration > Preferences > Remote Data Access).
 2. Start `live_detection.py` **before the first session starts**, ideally before the trigger test. It must see every session start to reset the baseline at the same samples as the offline analysis.
-3. Then start the MATLAB task. `Ctrl+C` stops the script.
+3. Then start the MATLAB task and type the **same subject ID** (otherwise MATLAB reads other flag files and receives nothing). `Ctrl+C` stops the script.
 
 ### Live vs offline
 From the first session start after the script connects, the live presses are identical to the offline ones computed on the same recording, and so is the channel selection. The only differences are outside the sessions, where nothing is counted anyway:
@@ -223,9 +234,29 @@ From the first session start after the script connects, the live presses are ide
 - A probe left open by a session start or end stays excluded live until then. Offline it is dropped. This only happens during the trigger test, which is already between sessions.
 
 ### Latency
-A press is only known once it has ended (the signal is back below `lo`) and has lasted at least `MIN_DURATION`. MATLAB therefore registers it about one press duration after its onset, plus up to ~50 ms of polling and the RDA block length. MATLAB's own inter-response times, and its triggers 10/11, use this registration time. The true onsets are in `live_presses_*.csv` (`onset_s`) and can be recomputed offline.
+A press is only known once it has ended (the signal is back below `lo`) and has lasted at least `MIN_DURATION`. MATLAB therefore registers it about one press duration after its onset, plus up to ~50 ms of polling and the RDA block length. MATLAB's own inter-response times, and its triggers 10/11, use this registration time. The true onsets are in `live_presses_*.csv` (`onset_s`) and can be recomputed offline. The `WallTime` of the `auto_detections` file is the moment MATLAB read the flag, not the onset.
 
 ### Order of operations
-1. Enable RDA in BrainVision Recorder (Configurations -> Pewferences -> Remote Data Access) and start monitoring
+1. Enable RDA in BrainVision Recorder (Configuration -> Preferences -> Remote Data Access) and start monitoring
 2. Start `live_detection.py` with the command above. The terminal should confirm RDA connection and show that it detects all five force channels. When Nap 1 ends it prints the number of presses per channel and the channels that are kept.
-3. Start `script_TickToz_Eva.m` and run the trigger test or the session as usual.
+3. Start `script_TickToz_Eva_new_GUI.m`, type the same subject ID, and run the trigger test or the session as usual. Check that `SIMULATION_MODE` is `false` (otherwise no trigger reaches the EEG).
+
+### Known behaviour
+A squeeze longer than `MAX_DURATION` is rejected at the limit (`Flagged: TOO LONG`). If the signal is still above the high threshold afterwards, a new candidate starts and can be accepted as a normal press, which then also increments a flag after the selection. Offline and live behave the same.
+
+### Output files
+```text
+<main_path>/
+  data/sub<ID>/<session>/                 # written by MATLAB (session0_test, session1_wake, session2_nap1, session3_nap2, session4_wake)
+    logs/              sub<ID>_<session>_log_<date_time>.csv    # event journal (RESPONSE and RESET include the automatic ones)
+    data/              sub<ID>_<session>_data_<date_time>.csv   # one row per event, streaks, thresholds, probe count
+    auto_detections/   sub<ID>_<session>_auto_<date_time>.csv   # one row per automatic detection, same columns as data/
+    audio_recordings/  sub<ID>_probe<NN>_<type>.wav             # one recording per probe
+  live_detect/sub<ID>/                    # written by live_detection.py
+    resp_flag.txt, reset_flag.txt, activity_flag.txt
+    logs/
+      live_markers_sub<ID>_<date_time>.csv
+      live_presses_sub<ID>_<date_time>.csv
+      live_presses_preselection_sub<ID>_<date_time>.csv   # only with --response
+      live_selection_sub<ID>_<date_time>.csv              # only with --response
+```
