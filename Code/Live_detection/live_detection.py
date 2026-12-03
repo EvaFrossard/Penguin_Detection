@@ -26,13 +26,24 @@ channels before the selection are kept in live_presses_preselection_*.csv, and t
 If the script is restarted after Nap 1, or Recorder is restarted before it ends, the selection is lost: pin the
 channels with --resp-channel / --reset-channel (flags active from the start, no selection).
 
+Before the channel selection (test, Wake1, Nap1), a press on ANY of the five channels also increments
+<flag-dir>/sub<ID>/activity_flag.txt: MATLAB only restarts its no-response timer on it (no Response/Reset, no streak,
+no trigger 10/11). From the selection on, only the Response / Reset flags are used.
+
+The script stops by itself when the 5th real session (test, Wake1, Nap1, Nap2, Wake2) ends, i.e. at the end of Wake 2
+(--stop-after N changes the session, 0 never stops). The logs are closed first.
+
+Everything is saved per subject: <flag-dir>/sub<ID>/ holds the flag files and logs/, and every file name contains
+sub<ID>. The subject ID must be the one typed in MATLAB (MATLAB reads <main_path>/live_detect/sub<ID>/...).
+
 Usage (on the recording PC, with RDA enabled in Recorder):
-    python live_detection.py --response R
-    python live_detection.py --resp-channel "Left Thumb" --reset-channel "Right Thumb"
+    python live_detection.py --subject TT015 --response R
+    python live_detection.py --subject TT015 --resp-channel "Left Thumb" --reset-channel "Right Thumb"
 """
 import argparse
 import csv
 import os
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -60,6 +71,8 @@ RESPONSE_PARAMS = DetectorParams(k_high=21.0, k_low=3.0, min_duration_s=0.10, ma
 RESET_PARAMS = DetectorParams(k_high=28.0, k_low=3.0, min_duration_s=0.10, max_duration_s=2.5, refractory_s=0,
                               floor_max=100.0, floor_min=110.0, quiet_s=60.0, decay_rate=0.9,
                               rise_frac=0.5, rise_alpha=0.7)
+
+DEFAULT_STOP_AFTER = 5  # real sessions (>= 60 s) counted from the start of this run: test, Wake1, Nap1, Nap2, Wake2 -> stop
 
 DEFAULT_FLAG_DIR = Path(r"C:\Users\MATLAB.PSL5216024\Documents\TickToz_IloSara\live_detect")  # main_path in MATLAB
 
@@ -212,27 +225,40 @@ SELECTION_COLUMNS = ["wall_time", "stream_t", "hand", "channel", "event", "n_pre
 # MAIN LOOP
 ########################################################################################################################
 
-def run(host, port, selection, flag_dir, log_dir):
+class SessionLimitReached(Exception):
+    """The last real session we were asked to follow has ended."""
+
+
+def run(host, port, selection, subject, flag_root, log_root=None, stop_after=DEFAULT_STOP_AFTER):
+    tag = f"sub{subject}"  # same naming as MATLAB's subFolder
+    flag_dir = flag_root / tag
+    log_dir = (log_root / tag) if log_root else flag_dir / "logs"
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    logs = {"press": CsvLog(log_dir / f"live_presses_{stamp}.csv", PRESS_COLUMNS),
-            "marker": CsvLog(log_dir / f"live_markers_{stamp}.csv", MARKER_COLUMNS)}
+    logs = {"press": CsvLog(log_dir / f"live_presses_{tag}_{stamp}.csv", PRESS_COLUMNS),
+            "marker": CsvLog(log_dir / f"live_markers_{tag}_{stamp}.csv", MARKER_COLUMNS)}
     if selection.selected is None:  # pinned channels need neither
-        logs["pre"] = CsvLog(log_dir / f"live_presses_preselection_{stamp}.csv", PRESS_COLUMNS)
-        logs["selection"] = CsvLog(log_dir / f"live_selection_{stamp}.csv", SELECTION_COLUMNS)
+        logs["pre"] = CsvLog(log_dir / f"live_presses_preselection_{tag}_{stamp}.csv", PRESS_COLUMNS)
+        logs["selection"] = CsvLog(log_dir / f"live_selection_{tag}_{stamp}.csv", SELECTION_COLUMNS)
     flags = {"Response": FlagCounter(flag_dir / "resp_flag.txt"),
-             "Reset": FlagCounter(flag_dir / "reset_flag.txt")}
+             "Reset": FlagCounter(flag_dir / "reset_flag.txt"),
+             "Activity": FlagCounter(flag_dir / "activity_flag.txt")}  # any-channel press before the selection
+    print(f"Subject {subject}")
     print("Logs  -> " + "\n         ".join(log.f.name for log in logs.values()))
-    print(f"Flags -> {flag_dir} (resp={flags['Response'].count}, reset={flags['Reset'].count})")
+    print(f"Flags -> {flag_dir} (resp={flags['Response'].count}, reset={flags['Reset'].count}, "
+          f"activity={flags['Activity'].count})")
 
     try:
         while True:
             try:
                 with RDAClient(host, port) as client:
                     print(f"Connected to RDA at {host}:{port}, waiting for START...")
-                    _stream(client, selection, flags, logs)
+                    _stream(client, selection, flags, logs, stop_after)
             except (ConnectionError, OSError) as e:
                 print(f"[{datetime.now():%H:%M:%S}] RDA not available ({e}). Retrying in 2 s...")
                 time.sleep(2)
+    except SessionLimitReached:
+        print(f"[{datetime.now():%H:%M:%S}] Real session {stop_after} (Wake 2 by default) has ended: detection "
+              f"stopped, logs saved.")
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
@@ -240,7 +266,7 @@ def run(host, port, selection, flag_dir, log_dir):
             log.close()
 
 
-def _stream(client, selection, flags, logs):
+def _stream(client, selection, flags, logs, stop_after=DEFAULT_STOP_AFTER):
     detectors, tracker, fs = [], None, None
     col_idx = {}
     n_samples, last_block = 0, None
@@ -309,9 +335,13 @@ def _stream(client, selection, flags, logs):
                                       "excluded_after": tracker.excluded})
                 if selection.selected is None and tracker.ended_real == SELECT_AFTER_SESSION:
                     detectors = _select_channels(selection, detectors, tracker, t, logs)
+                if stop_after and tracker.ended_real == stop_after:
+                    raise SessionLimitReached
 
             for d in detectors:
                 press = d.step(t, columns[d.channel][j], new_session, tracker.excluded)
+                if d.state.discard is not None:
+                    _on_discard(d, tracker)
                 if press is not None:
                     _on_press(d, press, t, tracker, flags, logs, selection)
 
@@ -354,6 +384,7 @@ def _on_press(d, press, t, tracker, flags, logs, selection):
                 groups[-1][1] = max(groups[-1][1], press["peak_amp"])
             else:
                 groups.append([press["onset_t"], press["peak_amp"]])
+            flags["Activity"].bump()  # any channel: MATLAB only restarts its no-response timer
         elif not merged:
             flags[d.event].bump()
 
@@ -369,10 +400,25 @@ def _on_press(d, press, t, tracker, flags, logs, selection):
     else:
         logs["press"].write(row)
 
-    what = "rejected (too long)" if press["rejected"] else "merged, no flag" if merged else \
-        "counted for the selection, no flag" if selecting else f"-> {d.event.lower()} flag = {flags[d.event].count}"
+    if press["rejected"]:
+        what = "Flagged: TOO LONG"
+    elif selecting:
+        what = ("merged, " if merged else "") + f"counted for the selection, activity flag = {flags['Activity'].count}"
+    elif merged:
+        what = "merged, no flag"
+    else:
+        what = f"-> {d.event.lower()} flag = {flags[d.event].count}"
     print(f"[{datetime.now():%H:%M:%S}] {tracker.label:<11} {d.event:<8} ({d.channel}) "
-          f"onset {press['onset_t']:.2f}s peak {press['peak_amp']:.0f}  {what}")
+          f"onset {press['onset_t']:.2f}s dur {press['offset_t'] - press['onset_t']:.2f}s "
+          f"peak {press['peak_amp']:.0f}  {what}")
+
+
+def _on_discard(d, tracker):
+    """A candidate fell below the low threshold before min_duration_s: print it (nothing is counted or sent)."""
+    reason, onset_t, offset_t, peak = d.state.discard
+    d.state.discard = None
+    print(f"[{datetime.now():%H:%M:%S}] {tracker.label:<11} {d.event:<8} ({d.channel}) "
+          f"onset {onset_t:.2f}s dur {offset_t - onset_t:.2f}s peak {peak:.0f}  Flagged: {reason}")
 
 
 def _hand(text):
@@ -384,16 +430,27 @@ def _hand(text):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--subject", required=True, help="subject ID exactly as typed in MATLAB (e.g. TT015): outputs go "
+                    "to <flag-dir>/sub<ID>/ and every file name contains sub<ID>")
     ap.add_argument("--response", type=_hand, help="Response hand, R or L (the other hand gives the Reset). The channel "
                     "of each hand is selected after Nap 1")
     ap.add_argument("--resp-channel", help="pin the Response channel (with --reset-channel): no selection, flags are "
                     "active from the start")
     ap.add_argument("--reset-channel", help="pin the Reset channel (with --resp-channel)")
+    ap.add_argument("--stop-after", type=int, default=DEFAULT_STOP_AFTER, metavar="N",
+                    help="stop when the N-th real session (>= 60 s) seen by this run ends; default 5 = end of Wake 2 "
+                    "when the script was started before the test session. After a restart, count again from 1 "
+                    "(e.g. restarted before Nap 2: --stop-after 4). 0 = never stop")
     ap.add_argument("--host", default="localhost", help="PC running BrainVision Recorder")
     ap.add_argument("--port", type=int, default=RDA_PORT_32BIT)
-    ap.add_argument("--flag-dir", type=Path, default=DEFAULT_FLAG_DIR, help="must match respFlagPath in MATLAB")
-    ap.add_argument("--log-dir", type=Path, help="default: <flag-dir>/logs")
+    ap.add_argument("--flag-dir", type=Path, default=DEFAULT_FLAG_DIR, help="<main_path>\\live_detect in MATLAB (the sub<ID> folder is "
+                    "added automatically)")
+    ap.add_argument("--log-dir", type=Path, help="default: <flag-dir>/sub<ID>/logs (sub<ID> is added here too)")
     args = ap.parse_args()
+
+    args.subject = args.subject.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", args.subject):
+        ap.error("--subject: letters, digits, '_' and '-' only (it becomes part of folder and file names)")
 
     resp, reset = args.resp_channel, args.reset_channel
     if bool(resp) != bool(reset):
@@ -409,7 +466,7 @@ def main():
     else:
         ap.error("give --response R|L, or pin both channels with --resp-channel and --reset-channel")
 
-    run(args.host, args.port, selection, args.flag_dir, args.log_dir or args.flag_dir / "logs")
+    run(args.host, args.port, selection, args.subject, args.flag_dir, args.log_dir, args.stop_after)
 
 
 if __name__ == "__main__":

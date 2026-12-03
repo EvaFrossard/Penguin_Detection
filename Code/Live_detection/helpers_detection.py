@@ -199,7 +199,7 @@ class DetectorParams:
 class DetectorState:
     """Everything the detector remembers from one sample to the next, for one channel."""
     __slots__ = ("state", "onset_t", "peak", "refractory_until",
-                 "floor", "applied_floor", "last_signal_t", "last_decay_t")
+                 "floor", "applied_floor", "last_signal_t", "last_decay_t", "discard")
 
     def __init__(self, params: DetectorParams, t0: float):
         self.state = "REST"
@@ -209,6 +209,9 @@ class DetectorState:
         self.applied_floor = self.floor      # floor used on the last sample (before any rise at that sample)
         self.last_signal_t = t0              # last confirmed press, or last reset
         self.last_decay_t = t0
+        # Set when a candidate is dropped for being too short: ("TOO SHORT", onset_t, offset_t, peak). Only read by
+        # live_detection.py (to print it); it never influences the detection itself, offline or live.
+        self.discard = None
 
 
 def _step_detector(st: DetectorState, t_i, x_i, med_i, sigma_i, p: DetectorParams,
@@ -251,6 +254,7 @@ def _step_detector(st: DetectorState, t_i, x_i, med_i, sigma_i, p: DetectorParam
         st.peak = max(st.peak, x_i)
         if x_i < lo:
             st.state = "REST"
+            st.discard = ("TOO SHORT", st.onset_t, t_i, st.peak)  # fell below `lo` before min_duration_s
         elif t_i - st.onset_t >= p.min_duration_s:
             st.state = "ACTIVE"
 
