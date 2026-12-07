@@ -1,4 +1,5 @@
 import os
+import re
 
 import numpy as np
 import pandas as pd
@@ -129,11 +130,35 @@ def load_eeg_data(fif_files, experiment_stage, session_map, stages_df, full_stag
 
     return Y, indices, sessions_meta, fs, ch_names
 
+def channel_side(ch):
+    """10-20 side of an electrode: 'L' for odd numbers, 'R' for even numbers, 'M' on the midline (z)."""
+    num = re.search(r'\d+$', ch)
+    return 'M' if num is None else ('L' if int(num.group()) % 2 else 'R')
+
+
+def region_channels(ch_names, REGIONS):
+    """Region name -> indices of its channels in ch_names.
+
+    REGIONS maps a region name to its channel prefixes, e.g. 'Frontal': ['Fp', 'AF', 'F'] (both sides and the midline),
+    or to (prefixes, side) with side 'L', 'R' or 'M' to keep only that side, e.g. 'Frontal L': (['Fp', 'AF', 'F'], 'L').
+    REGIONS = None gives one region per channel.
+    """
+    if REGIONS is None:  # one feature per channel
+        return {c: [i] for i, c in enumerate(ch_names)}
+    prefix = [c.rstrip('0123456789z') for c in ch_names]  # remove trailing characters
+    region_idx = {}
+    for r, spec in REGIONS.items():
+        pre, side = (spec, None) if isinstance(spec, list) else spec
+        region_idx[r] = [i for i, (c, pr) in enumerate(zip(ch_names, prefix))
+                         if pr in pre and side in (None, channel_side(c))]
+        assert region_idx[r], f'no channel in region {r}'
+    return region_idx
+
+
 def band_power_envelopes(X, fs, ch_names, REGIONS, BANDS, FS_ENV=10, ENV_SMOOTH_S=0.5):
-    """(n_times, n_channels) EEG -> (n_times_env, n_regions * n_bands) log band envelopes."""
-    prefix = [c.rstrip('0123456789z') for c in ch_names] # remove trailing characters 
-    region_idx = {r: [i for i, pr in enumerate(prefix) if pr in pre] for r, pre in REGIONS.items()}
-    step = int(fs / FS_ENV) 
+    """(n_times, n_channels) EEG -> (n_times_env, n_regions * n_bands) log band envelopes (REGIONS: see region_channels)."""
+    region_idx = region_channels(ch_names, REGIONS)
+    step = int(fs / FS_ENV)
     feats = []
     for lo, hi in BANDS.values():
         sos = signal.butter(4, (lo, hi), 'bandpass', output='sos', fs=fs)
@@ -143,6 +168,42 @@ def band_power_envelopes(X, fs, ch_names, REGIONS, BANDS, FS_ENV=10, ENV_SMOOTH_
             e = uniform_filter1d(e, int(ENV_SMOOTH_S * fs), mode='nearest')[step // 2::step] # smoothing and decimation
             feats.append(np.log(e))
     return np.column_stack(feats)
+
+
+def plot_state_topomaps(state_means, feature_names, ch_names, REGIONS, BANDS, montage='standard_1020', cmap='RdBu_r',
+                        save_path=None):
+    """Topomap of every state's mean band power: one row per frequency band, one column per state.
+
+    state_means: (n_features, K) from hmm.get_means(), the EEG features being named '<region> <band>'. Every channel of a
+    region shows the region's value; channels in no region (e.g. the midline with left / right regions) are left out and
+    interpolated over. One colour scale for the whole figure, so the bands and states can be compared.
+    """
+    feature_names = list(feature_names)
+    region_idx = region_channels(ch_names, REGIONS)
+    used = sorted({i for idx in region_idx.values() for i in idx})
+    info = mne.create_info([ch_names[i] for i in used], sfreq=1, ch_types='eeg')
+    info.set_montage(montage)
+    col = {i: j for j, i in enumerate(used)}  # channel index -> position in info
+    K = state_means.shape[1]
+    maps = np.zeros((len(BANDS), K, len(used)))
+    for bi, band in enumerate(BANDS):
+        for r, idx in region_idx.items():
+            maps[bi][:, [col[i] for i in idx]] = state_means[feature_names.index(f'{r} {band}')][:, None]
+    v = np.abs(maps).max()
+
+    fig, axes = plt.subplots(len(BANDS), K, figsize=(1.8 * K + 1.2, 1.8 * len(BANDS)), squeeze=False)
+    for bi, band in enumerate(BANDS):
+        for k in range(K):
+            im, _ = mne.viz.plot_topomap(maps[bi, k], info, axes=axes[bi, k], show=False, cmap=cmap, vlim=(-v, v),
+                                         contours=0, sensors=True)
+            if bi == 0:
+                axes[bi, k].set_title(f'State {k + 1}')
+        axes[bi, 0].text(-0.15, 0.5, band, transform=axes[bi, 0].transAxes, rotation=90, ha='right', va='center')
+    fig.colorbar(im, ax=axes, shrink=0.6, label='State mean (z-score)')
+    if save_path is not None:
+        fig.savefig(save_path, dpi=150, bbox_inches='tight')
+    plt.show()
+    return fig
 
 def get_logger(log_file, mode='w'):
     """Logger that prints to the notebook and writes to log_file."""
@@ -282,6 +343,79 @@ def add_feat_to_Y(Y_prep, indices_prep, indices, sessions_meta, feature_names, f
         log.info(f'indices_prep shape: {indices_prep.shape}')
     return Y_prep, indices_prep, indices, sessions_meta, feature_names
 
+def remove_bad_spans(Y_prep, indices_prep, indices, sessions_meta, fs_prep, margin_s=0, MIN_SEGMENT_S=10,
+                     standardise_by=None, VERBOSE=True, log=None):
+    """Cut the spans annotated as bad (sessions_meta.bad_spans, s from the window start) out of Y_prep.
+    margin_s widens each span on both sides (the envelope smoothing spreads an artefact around it). The good stretches
+    shorter than MIN_SEGMENT_S are dropped too, and the sessions left without any are dropped.
+    standardise_by: None, 'subject' or 'session': standardise again without the bad samples, which skewed the mean / std.
+    Returns Y_prep, indices_prep (one row per session, into the new Y_prep), indices_seg (one row per continuous segment:
+    a session cut by a bad span gives several, to give the HMM so that it does not link the two sides of a cut),
+    indices, sessions_meta (with the columns seg_start / seg_end: rows of indices_seg of each session, kept_s, and
+    kept_spans: (start, end) in s from the window start of each of its segments)."""
+    Y_out, seg, sess_rows, kept_s, kept_spans = [], [], [], [], []
+    offset = 0
+    min_len = int(np.ceil(MIN_SEGMENT_S * fs_prep))
+    for s, (a, b) in enumerate(indices_prep):
+        n = b - a
+        t = (np.arange(n) + 0.5) / fs_prep  # centre of each sample, s from the window start
+        good = np.ones(n, bool)
+        for on, off in sessions_meta.bad_spans.iloc[s]:
+            good &= (t < on - margin_s) | (t >= off + margin_s)
+        d = np.diff(np.r_[0, good.astype(np.int8), 0])
+        runs = [(r0, r1) for r0, r1 in zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)) if r1 - r0 >= min_len]
+        first_seg = len(seg)
+        for r0, r1 in runs:
+            Y_out.append(Y_prep[a + r0:a + r1])
+            seg.append((offset, offset + r1 - r0))
+            offset += r1 - r0
+        sess_rows.append((first_seg, len(seg)))
+        kept_spans.append([(r0 / fs_prep, r1 / fs_prep) for r0, r1 in runs])  # s from the window start
+        kept_s.append(sum(r1 - r0 for r0, r1 in runs) / fs_prep)
+        msg = (f"  {sessions_meta.subject.iloc[s]}: {len(runs)} segment(s), {kept_s[-1] / 60:.1f} / {n / fs_prep / 60:.1f} min "
+               f"kept ({1 - kept_s[-1] / (n / fs_prep):.1%} removed)")
+        if VERBOSE: print(msg)
+        if log: log.info(msg)
+
+    sess_rows = np.array(sess_rows).reshape(-1, 2)
+    keep = sess_rows[:, 1] > sess_rows[:, 0]
+    if not keep.all():
+        msg = f'dropping {sessions_meta.subject[~keep].tolist()} (no good segment of at least {MIN_SEGMENT_S} s)'
+        if VERBOSE: print(msg)
+        if log: log.warning(msg)
+    indices_seg = np.array(seg).reshape(-1, 2)
+    Y_prep = np.vstack(Y_out)
+    indices_prep = np.column_stack([indices_seg[sess_rows[keep, 0], 0], indices_seg[sess_rows[keep, 1] - 1, 1]])
+    indices = indices[keep]  # still points into the raw EEG Y, with the bad spans
+    sessions_meta = sessions_meta[keep].reset_index(drop=True)
+    sessions_meta['seg_start'], sessions_meta['seg_end'] = sess_rows[keep, 0], sess_rows[keep, 1]
+    sessions_meta['kept_s'] = np.round(np.array(kept_s)[keep], 1)
+    sessions_meta['kept_spans'] = [kept_spans[i] for i in np.flatnonzero(keep)]
+
+    if standardise_by is not None:
+        groups = sessions_meta.subject if standardise_by == 'subject' else sessions_meta.index.to_series()
+        for g in groups.unique():
+            rows = np.concatenate([np.arange(a, b) for a, b in indices_prep[(groups == g).values]])
+            Y_prep[rows] = (Y_prep[rows] - Y_prep[rows].mean(axis=0)) / Y_prep[rows].std(axis=0)
+
+    msg = f'bad spans removed: Y_prep shape {Y_prep.shape}, {len(indices_seg)} continuous segments in {len(indices_prep)} sessions'
+    if VERBOSE: print(msg)
+    if log: log.info(msg)
+    return Y_prep, indices_prep, indices_seg, indices, sessions_meta
+
+
+def session_segments(s, sessions_meta, indices_prep, indices_seg, fs_prep):
+    """[(a, b, t0)] for each continuous segment of session s: rows a:b of Y_prep (or Gamma / vpath), whose first sample
+    starts t0 s after the window start. Without bad-span removal, one segment: the whole session from t0 = 0."""
+    row = sessions_meta.iloc[s]
+    if 'seg_start' in sessions_meta and 'kept_spans' not in sessions_meta:
+        raise ValueError('sessions_meta comes from a bad-span removal cached before kept_spans was added: '
+                         'reload utils_glhmm and run load_data again (it recomputes such caches)')
+    if 'kept_spans' not in sessions_meta:
+        return [(indices_prep[s, 0], indices_prep[s, 1], 0.0)]
+    return [(a, b, t0) for (a, b), (t0, _) in zip(indices_seg[row.seg_start:row.seg_end], row.kept_spans)]
+
+
 def eog_envelope(x, fs, FS_ENV, band, smooth_s):
     """(n_times,) EOG -> (n_times_env,) log amplitude envelope in band, on the same grid as band_power_envelopes."""
     sos = signal.butter(2, band, 'bandpass', output='sos', fs=fs)
@@ -378,13 +512,18 @@ OUT_DIR = Path('C:/Users/eva/Documents/Master/ICM/Ilo/Outputs/GLHMM')
 
 
 def load_data(BANDS, REGIONS, EXPERIMENT_STAGE = 'Nap1', NAP_DURATION_MIN = 30, FULL_STAGE = True, CROP_END_PROBE = True, PREPROC = True,
+              REMOVE_BAD_SPANS = False, MIN_SEGMENT_S = 10,
               SLEEP_STAGES = True, VERBOSE = False, ENV_SMOOTH_S = 2, FS_ENV = 4, EMG = False, EMG_BAND = None, EOG = False,
               EOG_FEATURES = None, ECG = False, ECG_FEATURES = None, HR_SMOOTH_S = 4, HRV_WIN_S = 30, ECG_MIN_RR_KEPT = 0.8,
               BEHAV = False, BEHAV_FEATURES = None, PRESS_RATE_SIGMA_S = 30, MIN_IRT_S = 5):
     """Load and prepare the EEG, physiological and behavioural features for the HMM.
     The result is cached in OUT_DIR/<TAG>/<TAG>.pkl with the parameters it was computed with, and recomputed when they differ.
+    REMOVE_BAD_SPANS: cut the spans annotated as bad out of Y_prep (after every feature is computed on the continuous signal),
+    with the good stretches shorter than MIN_SEGMENT_S.
     Returns Y_prep, indices_prep, indices, sessions_meta, fs (rate of the raw EEG), fs_prep (rate of Y_prep), ch_names,
-    feature_names, TAG."""
+    feature_names, TAG, indices_seg.
+    indices_prep has one row per session; indices_seg one row per continuous segment (the same as indices_prep without
+    REMOVE_BAD_SPANS): give indices_seg to hmm.train / decode, so that the HMM does not link the two sides of a removed span."""
 
     # Every parameter the result depends on. Those of a physiological / behavioural feature only count when it is added
     params = dict(EXPERIMENT_STAGE=EXPERIMENT_STAGE, FULL_STAGE=FULL_STAGE, NAP_DURATION_MIN=NAP_DURATION_MIN,
@@ -398,13 +537,16 @@ def load_data(BANDS, REGIONS, EXPERIMENT_STAGE = 'Nap1', NAP_DURATION_MIN = 30, 
         params.update(ECG_FEATURES=ECG_FEATURES, HR_SMOOTH_S=HR_SMOOTH_S, HRV_WIN_S=HRV_WIN_S, ECG_MIN_RR_KEPT=ECG_MIN_RR_KEPT)
     if BEHAV:
         params.update(BEHAV_FEATURES=BEHAV_FEATURES, PRESS_RATE_SIGMA_S=PRESS_RATE_SIGMA_S, MIN_IRT_S=MIN_IRT_S)
+    if REMOVE_BAD_SPANS:
+        params.update(REMOVE_BAD_SPANS=REMOVE_BAD_SPANS, MIN_SEGMENT_S=MIN_SEGMENT_S)
 
     # The tag names the folder and the files; the parameters it leaves out are checked against the ones saved in the cache
     MODEL_TAG = 'bandpower' if SLEEP_STAGES else 'raw'  # keeps the two kinds of model apart on disk
     TAG_DURATION = 'full_stage' if FULL_STAGE else f'first_{NAP_DURATION_MIN}min'
     PREPROC_TAG = 'preproc' if PREPROC else 'raw'
     FEAT_TAG = ''.join(f'_{name}' for name, on in [('emg', EMG), ('eog', EOG), ('ecg', ECG), ('behav', BEHAV)] if on)
-    TAG = f'{MODEL_TAG}_{EXPERIMENT_STAGE}_{TAG_DURATION}_{PREPROC_TAG}{FEAT_TAG}'
+    BAD_TAG = '_nobad' if REMOVE_BAD_SPANS else ''
+    TAG = f'{MODEL_TAG}_{EXPERIMENT_STAGE}_{TAG_DURATION}_{PREPROC_TAG}{FEAT_TAG}{BAD_TAG}'
     print(f'Tag: {TAG}')
 
     # Hypnogram: one row per scored 30-s epoch (08_sleep_stages only has the epochs that contain an event)
@@ -414,23 +556,29 @@ def load_data(BANDS, REGIONS, EXPERIMENT_STAGE = 'Nap1', NAP_DURATION_MIN = 30, 
     out_dir = OUT_DIR / TAG
     cache_file = out_dir / f'{TAG}.pkl'
     cached = pd.read_pickle(cache_file) if cache_file.exists() else None
-    if isinstance(cached, dict) and cached.get('params') == params:
+    # A bad-span removal cached before the kept_spans column existed cannot be put back on the time axis: recompute it
+    outdated = (REMOVE_BAD_SPANS and isinstance(cached, dict) and isinstance(cached.get('data'), tuple)
+                and 'kept_spans' not in cached['data'][3])
+    if outdated:
+        print(f'{cache_file} has no kept_spans in sessions_meta: recomputing')
+    if isinstance(cached, dict) and cached.get('params') == params and not outdated:
         print(f'Loading the cached data from {cache_file}')
         data = cached['data']
-        # Backward compatibility: older caches stored 8 values and omitted TAG.
-        if isinstance(data, tuple) and len(data) == 8:
-            data = (*data, TAG)
+        # Backward compatibility: older caches stored 8 values (no TAG) or 9 (no indices_seg), all without bad-span removal
+        if isinstance(data, tuple) and len(data) in (8, 9):
+            data = (*data[:8], TAG, data[1].copy())
             cached['data'] = data
             pd.to_pickle(cached, cache_file)
-            print('Updated the cached data to include the current TAG return value')
+            print('Updated the cached data to include the TAG and indices_seg return values')
     else:
-        if cached is not None:
+        if cached is not None and not outdated:
             print(f'{cache_file} was computed with other parameters: recomputing')
         print('LOADING AND PREPROCESSING EEG DATA')
         os.makedirs(out_dir, exist_ok=True)
         log = get_logger(out_dir / f'{TAG}.log')
         log.info(f'Tag: {TAG}\nparams: {params}')
-        fif_files = find_files(data_dir, '*_preprocessed.fif', VERBOSE, log=log)
+        fif_pattern = '*_preprocessed_ica.fif' if PREPROC_METHOD == 'ocular_ica' else '*_preprocessed.fif'
+        fif_files = find_files(data_dir, fif_pattern, VERBOSE, log=log)
 
         # Which raw 'Session N' is Nap2 differs between subjects (e.g. TT004 -> Session 7), so take the mapping from the GAMM tables
         session_map = pd.read_csv(GAMM_DIR / '09_presses_staged.csv')[['subname', 'session', 'session_raw']].drop_duplicates()
@@ -459,7 +607,7 @@ def load_data(BANDS, REGIONS, EXPERIMENT_STAGE = 'Nap1', NAP_DURATION_MIN = 30, 
                 rows = np.concatenate([np.arange(a, b) for a, b in indices_prep[(sessions_meta.subject == sub).values]])
                 Y_prep[rows] = (Y_prep[rows] - Y_prep[rows].mean(axis=0)) / Y_prep[rows].std(axis=0)
             fs_prep = FS_ENV
-            feature_names = [f'{r} {b}' for b in BANDS for r in REGIONS]
+            feature_names = [f'{r} {b}' for b in BANDS for r in (ch_names if REGIONS is None else REGIONS)]
         elif PREPROC:
             Y_prep, indices_prep, prep_log = preproc.preprocess_data(data=Y, indices=indices, fs=fs,
                 dampen_extreme_peaks=5,
@@ -607,8 +755,18 @@ def load_data(BANDS, REGIONS, EXPERIMENT_STAGE = 'Nap1', NAP_DURATION_MIN = 30, 
             Y_prep, indices_prep, indices, sessions_meta, feature_names = add_feat_to_Y(
                     Y_prep, indices_prep, indices, sessions_meta, feature_names, behav_feat, BEHAV_FEATURES, 'fewer than 2 IRT intervals', VERBOSE=VERBOSE, log=log)
 
+        indices_seg = indices_prep.copy()
+        if REMOVE_BAD_SPANS:
+            # Done last: the filters, envelopes and interpolations above run on the continuous signal of each session.
+            # The envelope smoothing spreads an artefact over ENV_SMOOTH_S, so the spans are widened by half of it
+            Y_prep, indices_prep, indices_seg, indices, sessions_meta = remove_bad_spans(
+                Y_prep, indices_prep, indices, sessions_meta, fs_prep,
+                margin_s=ENV_SMOOTH_S / 2 if SLEEP_STAGES else 0, MIN_SEGMENT_S=MIN_SEGMENT_S,
+                standardise_by='subject' if SLEEP_STAGES else 'session' if PREPROC else None, VERBOSE=VERBOSE, log=log)
+            assert np.isfinite(Y_prep).all(), 'NaN/inf in Y_prep'
+
         # Save the preprocessed data with its parameters, to avoid re-running the long load_eeg_data step
-        data = (Y_prep, indices_prep, indices, sessions_meta, fs, fs_prep, ch_names, feature_names, TAG)
+        data = (Y_prep, indices_prep, indices, sessions_meta, fs, fs_prep, ch_names, feature_names, TAG, indices_seg)
         pd.to_pickle({'params': params, 'data': data}, cache_file)
         print(f'Saved to {cache_file}')
     return data

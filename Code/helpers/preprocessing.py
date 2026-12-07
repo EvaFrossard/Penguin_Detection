@@ -22,8 +22,8 @@ import pandas as pd
 from pathlib import Path
 
 # CONFIGURATION
-DIR_EEG = Path(r"C:\Users\eva\Documents\Master\ICM\Ilo\EEG")
-QC_CSV = Path(r"C:\Users\eva\Documents\Master\ICM\Ilo\GLHMM\bad_segments_channels.csv")
+DIR_EEG = Path(r"C:\Users\eva\Documents\Master\ICM\Ilo\Data\EEG")
+QC_CSV = Path(r"C:\Users\eva\Documents\Master\ICM\Ilo\Data\GLHMM\bad_segments_channels.csv")
 RAW_SUFFIX = ".edf"
 PREPROC_SUFFIX = "_preprocessed.fif"
 
@@ -54,7 +54,8 @@ BAD_SPAN_LABEL = "BAD_segment"
 ICA_SUFFIX = "_ica.fif"
 # False: the ocular components are kept. The analysed Nap1 windows are recorded with the eyes closed, and the slow eye
 # movements of sleep onset are part of what is studied. Also applied to the saved ICAs, whose files are left unchanged
-ICA_REMOVE_OCULAR = False
+ICA_REMOVE_OCULAR = True
+if ICA_REMOVE_OCULAR: PREPROC_SUFFIX = "_preprocessed_ica.fif"  # to avoid confusion with the ICA-removed version
 ICA_N_COMPONENTS = 30
 ICA_L_FREQ = 1.0 # high-pass filtering before ICA
 ICA_RANDOM_STATE = 42 # for repeatability
@@ -299,8 +300,8 @@ def remove_ica_artifacts(raw, ica, z=ICA_ACTIVE_Z, pad_s=ICA_ACTIVE_PAD_S, ramp_
 
 def load_ica(path_ica, raw, bad_channels=()):
     """Read a saved ICA. Returns None when there is none, or when it was fitted on other channels.
-    Without ICA_REMOVE_OCULAR, the automatically labelled ocular components are taken out of its `exclude` (unless also
-    labelled cardiac); components excluded by hand are kept."""
+    The cardiac components (ica.labels_['ecg']) are always excluded, the ocular ones (ica.labels_['eog']) only when
+    ICA_REMOVE_OCULAR is True; components excluded by hand are kept."""
     if not os.path.exists(path_ica):
         return None
     ica = mne.preprocessing.read_ica(path_ica, verbose=False)
@@ -309,9 +310,11 @@ def load_ica(path_ica, raw, bad_channels=()):
         expected.append(REF_CHANNEL)
     if ica.ch_names != expected:
         return None
-    if not ICA_REMOVE_OCULAR:
-        ocular = set(ica.labels_.get('eog', [])) - set(ica.labels_.get('ecg', []))
-        ica.exclude = [k for k in ica.exclude if k not in ocular]
+    ecg = {int(k) for k in ica.labels_.get('ecg', [])}
+    eog = {int(k) for k in ica.labels_.get('eog', [])}
+    manual = {int(k) for k in ica.exclude} - ecg - eog   # components excluded by hand
+    # cardiac: always removed; ocular: only with ICA_REMOVE_OCULAR; hand-picked components are kept in both cases
+    ica.exclude = sorted(ecg | manual | (eog if ICA_REMOVE_OCULAR else set()))
     return ica
 
 
