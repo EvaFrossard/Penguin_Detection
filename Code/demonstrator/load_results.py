@@ -1,4 +1,5 @@
 """Load exported runs and prepare them for plotting (no plotting code here)."""
+import csv
 import json
 from pathlib import Path
 
@@ -10,8 +11,8 @@ DATA_DIR = Path(__file__).resolve().parent / 'data'
 
 def list_runs(root=DATA_DIR):
     """{folder name: meta} for every complete export."""
-    return {p.parent.name: json.loads(p.read_text(encoding='utf-8'))
-            for p in sorted(Path(root).glob('*/meta.json'))}
+    runs = {p.parent.name: json.loads(p.read_text(encoding='utf-8')) for p in sorted(Path(root).glob('*/meta.json'))}
+    return {name: meta for name, meta in runs.items() if 'method' in meta}  # data/eeg/meta.json is not a run
 
 
 def load_subject(run, subject, root=DATA_DIR):
@@ -96,3 +97,107 @@ def match_states(ref, new, runs, root=DATA_DIR):
         if colour[j] is None:
             colour[j], next_free = next_free, next_free + 1
     return colour, info
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# EEG excerpts (written by export_eeg.py)
+
+def list_eeg(root=DATA_DIR):
+    """Meta of the EEG export ({'ch_names': [...], 'subjects': [...]}), None if export_eeg.py has not been run."""
+    p = Path(root) / 'eeg' / 'meta.json'
+    return json.loads(p.read_text(encoding='utf-8')) if p.exists() else None
+
+
+def load_eeg(subject, root=DATA_DIR):
+    """{'signal': (n_channels, n_samples) in uV, 'fs', 'start_s', 'ch_names'}; None when the subject has no EEG file."""
+    p = Path(root) / 'eeg' / f'{subject}.npz'
+    if not p.exists():
+        return None
+    with np.load(p) as z:
+        d = {k: z[k] for k in z.files}
+    d['fs'], d['start_s'] = float(d['fs']), float(d['start_s'])
+    d['ch_names'] = [str(c) for c in d['ch_names']]
+    return d
+
+
+def eeg_slice(sig, fs, t0, t1, max_pts=3000):
+    """Samples of sig in [t0, t1) s (from the start of sig), min/max-decimated when there are too many to draw.
+    Returns times (s from the start of sig) and values."""
+    i0, i1 = max(int(np.floor(t0 * fs)), 0), min(int(np.ceil(t1 * fs)), len(sig))
+    y = np.asarray(sig[i0:i1], float)
+    if len(y) == 0:
+        return np.array([]), y
+    t = (i0 + np.arange(len(y))) / fs
+    if len(y) <= 2 * max_pts:
+        return t, y
+    k = len(y) // max_pts
+    m = len(y) // k * k
+    yb, tb = y[:m].reshape(-1, k), t[:m].reshape(-1, k)
+    r = np.arange(len(yb))
+    a, b = np.minimum(yb.argmin(1), yb.argmax(1)), np.maximum(yb.argmin(1), yb.argmax(1))  # keep the peaks, in time order
+    return np.column_stack([tb[r, a], tb[r, b]]).ravel(), np.column_stack([yb[r, a], yb[r, b]]).ravel()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Drawing helpers
+
+def state_runs(labels, fs, t0, t1, K, max_runs=1500, max_bins=800):
+    """Runs of identical states in [t0, t1) s from the start of the labels, as (start s, end s, state).
+    When there are more than max_runs (100 Hz microstates over minutes), the most frequent state of each of at most
+    max_bins bins is returned instead. Removed samples (-1) are left out."""
+    none = (np.array([]), np.array([]), np.array([], int))
+    i0, i1 = max(int(np.floor(t0 * fs)), 0), min(int(np.ceil(t1 * fs)), len(labels))
+    if i1 <= i0:
+        return none
+    seg = np.asarray(labels[i0:i1]).astype(int)
+    s, e, st = run_length(seg)
+    if len(s) <= max_runs:
+        return (i0 + s) / fs, (i0 + e) / fs, st
+    binlen = int(np.ceil(len(seg) / max_bins))
+    nb = -(-len(seg) // binlen)
+    counts, ok = np.zeros((nb, K)), seg >= 0
+    np.add.at(counts, (np.arange(len(seg))[ok] // binlen, seg[ok]), 1)
+    dom = np.where(counts.sum(axis=1) > 0, counts.argmax(axis=1), -1)
+    s, e, st = run_length(dom)
+    return (i0 + s * binlen) / fs, (i0 + np.minimum(e * binlen, len(seg))) / fs, st
+
+
+def parse_time(text):
+    """'h:mm:ss', 'mm:ss' or a number of minutes -> seconds; None when it cannot be read."""
+    try:
+        parts = [float(p) for p in str(text).strip().split(':')]
+    except ValueError:
+        return None
+    if not 1 <= len(parts) <= 3 or any(p < 0 for p in parts):
+        return None
+    if len(parts) == 1:
+        return parts[0] * 60
+    total = 0.0
+    for p in parts:
+        total = total * 60 + p
+    return total
+
+
+def fmt_time(s):
+    s = int(round(s))
+    return f'{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}'
+
+
+def time_ticks(t0, t1, target=6):
+    """Tick positions (s) and their hh:mm:ss labels for the range [t0, t1]."""
+    step = next((s for s in (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800) if (t1 - t0) / s <= target), 3600)
+    vals = np.arange(np.ceil(t0 / step) * step, t1 + 1e-9, step)
+    return vals.tolist(), [fmt_time(v) for v in vals]
+
+
+def load_presses(root=DATA_DIR):
+    """{(subject, session): {'Response': times, 'Reset': times}}, times in s from the recording start; None when
+    export_presses.py has not been run."""
+    p = Path(root) / 'presses.csv'
+    if not p.exists():
+        return None
+    out = {}
+    with open(p, newline='', encoding='utf-8') as f:
+        for r in csv.DictReader(f):
+            out.setdefault((r['subname'], r['session']), {}).setdefault(r['event'], []).append(float(r['onset_abs_s']))
+    return {k: {e: np.array(sorted(v)) for e, v in d.items()} for k, d in out.items()}
