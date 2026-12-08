@@ -56,8 +56,8 @@ def stage_label(stage):
 
 def _run_label(name, meta):
     p = meta['params']
-    if meta['method'] == 'hmm':
-        return f"{meta['K']} states · {p.get('covtype', '')}".strip(' ·')
+    if meta['method'] == 'hmm':  # runs exported before the preprocessing comparison have no 'preproc': they are the baseline
+        return f"{meta['K']} states · {p.get('covtype', '')} · {p.get('preproc', 'baseline')}".strip(' ·')
     return f"{meta['K']} states · b={p.get('b_s', '?')} s · λ={p.get('lam', '?')}"
 
 
@@ -65,7 +65,10 @@ _labels = {n: _run_label(n, m) for n, m in RUNS.items()}
 RUN_LABELS = {n: (l if list(_labels.values()).count(l) == 1 else f'{l} ({n})') for n, l in _labels.items()}
 STAGES = sorted({stage_of(m) for m in RUNS.values()})
 SUBJECTS = sorted({s for m in RUNS.values() for s in m['subjects']})
-REFERENCE = {}  # method -> run whose state numbering gives the colours
+REFERENCE = {}  # method -> run whose state numbering gives the colours (a baseline run when there is one)
+for _n, _m in RUNS.items():
+    if _m['params'].get('preproc', 'baseline') == 'baseline':
+        REFERENCE.setdefault(_m['method'], _n)
 for _n, _m in RUNS.items():
     REFERENCE.setdefault(_m['method'], _n)
 
@@ -81,7 +84,9 @@ def options(names):
 DEFAULT_STAGE = STAGES[0]
 DEFAULT_SUBJECT = next((s for s in SUBJECTS if runs_for('hmm', s, DEFAULT_STAGE) and runs_for('microstates', s, DEFAULT_STAGE)),
                        SUBJECTS[0])
-INIT_A, INIT_B = runs_for('hmm', DEFAULT_SUBJECT, DEFAULT_STAGE), runs_for('microstates', DEFAULT_SUBJECT, DEFAULT_STAGE)
+# Run B: a brain state analysis run, or another HMM run (e.g. another preprocessing method) to compare with run A
+INIT_A = runs_for('hmm', DEFAULT_SUBJECT, DEFAULT_STAGE)
+INIT_B = runs_for('microstates', DEFAULT_SUBJECT, DEFAULT_STAGE) + runs_for('hmm', DEFAULT_SUBJECT, DEFAULT_STAGE)
 
 
 @lru_cache(maxsize=128)
@@ -205,7 +210,10 @@ def build(applied, view, amps, linked):
             if k in data and k in tracks:
                 rows.append(dict(kind='state', key=k, run=run, sub=sub, d=data[k], h=h_small or 90,
                                  title=f"{METHOD_TITLE[RUNS[run]['method']]} · {RUN_LABELS[run]}",
-                                 short='HMM' if RUNS[run]['method'] == 'hmm' else 'BSA'))
+                                 short=f'Run {k.upper()}'))
+                if not whole:  # the samples removed by the preprocessing are labelled -1
+                    removed = float(np.mean(data[k]['labels'] < 0))
+                    notes.append(f'Run {k.upper()} ({RUN_LABELS[run]}): {removed:.1%} of the window removed.')
     if not rows:
         return _empty(), notes
     n, spacing = len(rows), (14 if whole else 52)
@@ -391,7 +399,7 @@ sidebar = html.Div(className='card sidebar', children=[
         html.Div([html.Strong('HMM'), html.Span('Run A', className='badge')], className='run-head'),
         field('Configuration', dcc.Dropdown(options(INIT_A), INIT_A[0] if INIT_A else None, id='run-a', clearable=False))]),
     html.Div(className='run-card b', children=[
-        html.Div([html.Strong('Brain state analysis'), html.Span('Run B', className='badge')], className='run-head'),
+        html.Div([html.Strong('Comparison'), html.Span('Run B', className='badge')], className='run-head'),
         field('Configuration', dcc.Dropdown(options(INIT_B), INIT_B[0] if INIT_B else None, id='run-b'))]),
     html.Div('03 EEG CHANNELS', className='step'),
     html.Div(className='checks scroll', children=[dcc.Checklist(EEG_CHANNELS, [c for c in DEFAULT_CHANNELS if c in EEG_CHANNELS],
@@ -401,7 +409,7 @@ sidebar = html.Div(className='card sidebar', children=[
     html.Div(className='checks', children=[dcc.Checklist(
         [{'label': 'Hypnogram', 'value': 'hyp'}, {'label': 'Responses / resets (on the hypnogram)', 'value': 'press'},
          {'label': 'EEG signals', 'value': 'eeg'}, {'label': 'EOG', 'value': 'eog'}, {'label': 'EMG', 'value': 'emg'},
-         {'label': 'HMM', 'value': 'a'}, {'label': 'Brain state analysis', 'value': 'b'}],
+         {'label': 'Run A', 'value': 'a'}, {'label': 'Run B', 'value': 'b'}],
         ['hyp', 'press', 'eeg', 'eog', 'emg', 'a', 'b'], id='tracks')]),
     html.Div('05 WHOLE SESSION', className='step'),
     html.Div(className='checks', children=[dcc.Checklist(
@@ -456,7 +464,7 @@ app.layout = html.Div([
             html.Div(className='card-head', children=[html.H3('Display window')]),
             html.Div(className='row', children=[
                 html.Span('Analysis', className='field-label'),
-                dcc.RadioItems([{'label': 'HMM', 'value': 'hmm'}, {'label': 'Brain state analysis', 'value': 'bsa'}], 'hmm',
+                dcc.RadioItems([{'label': 'Run A', 'value': 'hmm'}, {'label': 'Run B', 'value': 'bsa'}], 'hmm',
                                id='analysis', className='segmented', inputStyle={'display': 'none'}),
                 html.Span('Applies to both event plots. The configuration is the one applied in the Signal explorer.',
                           className='note')]),
@@ -519,7 +527,8 @@ def navigate(*_):
               Input('subject', 'value'), Input('session', 'value'), State('run-a', 'value'), State('run-b', 'value'),
               prevent_initial_call=True)
 def update_run_options(subject, session, cur_a, cur_b):
-    a, b = runs_for('hmm', subject, session), runs_for('microstates', subject, session)
+    a = runs_for('hmm', subject, session)
+    b = runs_for('microstates', subject, session) + a
     return options(a), (cur_a if cur_a in a else (a[0] if a else None)), options(b), (cur_b if cur_b in b else (b[0] if b else None))
 
 
@@ -637,7 +646,7 @@ def event_run(applied, analysis):
 def draw_events(applied, analysis, window):
     run = event_run(applied, analysis)
     window = min(max(int(window or 30), 5), 120)
-    name = 'HMM' if analysis == 'hmm' else 'Brain state analysis'
+    name = 'Run A' if analysis == 'hmm' else 'Run B'
     if not applied or not run:
         empty = message_fig(f'No {name} configuration selected in the Signal explorer.')
         return empty, empty, '', name, name, ''
@@ -680,7 +689,7 @@ def draw_space(applied, analysis, window, ax, ay, az):
     events, _ = pre_event(run, applied['session'], window)
     fig, note = event_space(events, run, ax, ay, az)
     sub = (f"Proportion of time in each selected state during the {window} s before each event. "
-           f"{'HMM' if analysis == 'hmm' else 'Brain state analysis'} · window: −{window} to 0 s")
+           f"{'Run A' if analysis == 'hmm' else 'Run B'} · window: −{window} to 0 s")
     return fig, note, sub
 
 

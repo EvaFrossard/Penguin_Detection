@@ -5,6 +5,8 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from glhmm import glhmm, preproc, utils, graphics
+from helpers.preproc_methods import (annotation_spans, merge_spans, autoreject_spans, rare_state_spans, rare_state_file,
+                                     file_hash, window_tag)
 import mne
 from pathlib import Path
 
@@ -36,7 +38,7 @@ def load_sleep_stages(hyp_df):
     return {sub: g.set_index('epoch_idx').sleep_stage.to_dict() for sub, g in hyp_df.groupby('subname')}
 
 def load_eeg_data(fif_files, experiment_stage, session_map, stages_df, full_stage=True, crop_end_probe=True,
-                  nap_duration_min=30, verbose=True, log=None):
+                  nap_duration_min=30, verbose=True, log=None, spans_fn=None):
     """Load and concatenate the EEG windows belonging to one experiment stage.
     Returns Y, indices, sessions_meta, fs and the EEG channel names."""
 
@@ -96,9 +98,7 @@ def load_eeg_data(fif_files, experiment_stage, session_map, stages_df, full_stag
             fs, ch_names = int(raw.info['sfreq']), raw.ch_names
         elif int(raw.info['sfreq']) != fs or raw.ch_names != ch_names:
             raise ValueError(f'{subject}: sampling rate or EEG channels differ from the first session')
-        bad_spans = [(max(o - raw.first_time, 0), min(o - raw.first_time + d, raw.times[-1]))
-                    for o, d, desc in zip(raw.annotations.onset, raw.annotations.duration, raw.annotations.description)
-                    if desc.upper().startswith('BAD')]
+        bad_spans = spans_fn(subject, raw) if spans_fn else annotation_spans(raw)
         bad_s = sum(b - a for a, b in bad_spans)
 
         X = raw.get_data(reject_by_annotation=None, verbose=0).T.astype(np.float32) * 1e6
@@ -416,6 +416,31 @@ def session_segments(s, sessions_meta, indices_prep, indices_seg, fs_prep):
     return [(a, b, t0) for (a, b), (t0, _) in zip(indices_seg[row.seg_start:row.seg_end], row.kept_spans)]
 
 
+def export_state_spans(tag, vpath, sessions_meta, indices_prep, indices_seg, fs_prep, state=None):
+    """Write the runs of one HMM state as bad spans, for the preprocessing method 'rare_state' (see preproc_methods.py).
+    Run it in the notebook after decoding the BASELINE model. state: 0-based index of the state to remove; None (default)
+    takes the state with the least coverage, i.e. the fewest samples of the Viterbi path over all the sessions.
+    The spans are in s from the window start, whatever the bad-span removal did to the time axis of vpath."""
+    states = np.asarray(vpath).argmax(axis=1) if np.ndim(vpath) == 2 else np.asarray(vpath)
+    K = np.shape(vpath)[1] if np.ndim(vpath) == 2 else int(states.max()) + 1
+    coverage = np.bincount(states, minlength=K) / len(states)
+    print('coverage of the states (share of the kept samples): ' + ', '.join(f'{k + 1}: {c:.1%}' for k, c in enumerate(coverage)))
+    if state is None:
+        state = int(np.argmin(coverage))
+    rows = []
+    for s, row in sessions_meta.iterrows():
+        for a, b, t0 in session_segments(s, sessions_meta, indices_prep, indices_seg, fs_prep):
+            e = np.flatnonzero(np.diff(np.r_[0, (states[a:b] == state).astype(int), 0]))
+            rows += [(row.subject, t0 + r0 / fs_prep, t0 + r1 / fs_prep) for r0, r1 in zip(e[::2], e[1::2])]
+    f = rare_state_file(tag)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    df = pd.DataFrame(rows, columns=['subject', 'start_s', 'end_s'])
+    df['state'] = state  # 0-based, kept for traceability
+    df.to_csv(f, index=False)
+    print(f'state {state + 1} removed (coverage {coverage[state]:.1%}, {df.subject.nunique()} subject(s)): '
+          f'{len(df)} span(s) written to {f}')
+
+
 def eog_envelope(x, fs, FS_ENV, band, smooth_s):
     """(n_times,) EOG -> (n_times_env,) log amplitude envelope in band, on the same grid as band_power_envelopes."""
     sos = signal.butter(2, band, 'bandpass', output='sos', fs=fs)
@@ -515,7 +540,8 @@ def load_data(BANDS, REGIONS, EXPERIMENT_STAGE = 'Nap1', NAP_DURATION_MIN = 30, 
               REMOVE_BAD_SPANS = False, MIN_SEGMENT_S = 10,
               SLEEP_STAGES = True, VERBOSE = False, ENV_SMOOTH_S = 2, FS_ENV = 4, EMG = False, EMG_BAND = None, EOG = False,
               EOG_FEATURES = None, ECG = False, ECG_FEATURES = None, HR_SMOOTH_S = 4, HRV_WIN_S = 30, ECG_MIN_RR_KEPT = 0.8,
-              BEHAV = False, BEHAV_FEATURES = None, PRESS_RATE_SIGMA_S = 30, MIN_IRT_S = 5):
+              BEHAV = False, BEHAV_FEATURES = None, PRESS_RATE_SIGMA_S = 30, MIN_IRT_S = 5,
+              PREPROC_METHOD = 'baseline'):
     """Load and prepare the EEG, physiological and behavioural features for the HMM.
     The result is cached in OUT_DIR/<TAG>/<TAG>.pkl with the parameters it was computed with, and recomputed when they differ.
     REMOVE_BAD_SPANS: cut the spans annotated as bad out of Y_prep (after every feature is computed on the continuous signal),
@@ -540,6 +566,19 @@ def load_data(BANDS, REGIONS, EXPERIMENT_STAGE = 'Nap1', NAP_DURATION_MIN = 30, 
     if REMOVE_BAD_SPANS:
         params.update(REMOVE_BAD_SPANS=REMOVE_BAD_SPANS, MIN_SEGMENT_S=MIN_SEGMENT_S)
 
+    # Preprocessing method of the comparison (see preproc_methods.py). 'baseline' adds nothing to params and TAG, so its
+    # caches stay valid. 'ocular_ica' reads the *_preprocessed_ica.fif files; 'autoreject' and 'rare_state' only change the bad spans
+    METHODS = ('baseline', 'ocular_ica', 'autoreject', 'rare_state')
+    assert PREPROC_METHOD in METHODS, f'PREPROC_METHOD must be one of {METHODS}'
+    assert PREPROC_METHOD == 'baseline' or REMOVE_BAD_SPANS, 'the preprocessing comparison needs REMOVE_BAD_SPANS=True'
+    tag_win = window_tag(EXPERIMENT_STAGE, FULL_STAGE, NAP_DURATION_MIN, CROP_END_PROBE)
+    if PREPROC_METHOD != 'baseline':
+        params.update(PREPROC_METHOD=PREPROC_METHOD)
+    if PREPROC_METHOD == 'rare_state':  # the cache must notice when the frozen rare-state spans change
+        if not rare_state_file(tag_win).exists():
+            raise FileNotFoundError(f'{rare_state_file(tag_win)} is missing: run the baseline and export_state_spans first')
+        params.update(RARE_STATE_SPANS=file_hash(rare_state_file(tag_win)))
+
     # The tag names the folder and the files; the parameters it leaves out are checked against the ones saved in the cache
     MODEL_TAG = 'bandpower' if SLEEP_STAGES else 'raw'  # keeps the two kinds of model apart on disk
     TAG_DURATION = 'full_stage' if FULL_STAGE else f'first_{NAP_DURATION_MIN}min'
@@ -547,6 +586,8 @@ def load_data(BANDS, REGIONS, EXPERIMENT_STAGE = 'Nap1', NAP_DURATION_MIN = 30, 
     FEAT_TAG = ''.join(f'_{name}' for name, on in [('emg', EMG), ('eog', EOG), ('ecg', ECG), ('behav', BEHAV)] if on)
     BAD_TAG = '_nobad' if REMOVE_BAD_SPANS else ''
     TAG = f'{MODEL_TAG}_{EXPERIMENT_STAGE}_{TAG_DURATION}_{PREPROC_TAG}{FEAT_TAG}{BAD_TAG}'
+    if PREPROC_METHOD != 'baseline':
+        TAG += f'_{PREPROC_METHOD}'
     print(f'Tag: {TAG}')
 
     # Hypnogram: one row per scored 30-s epoch (08_sleep_stages only has the epochs that contain an event)
@@ -584,7 +625,10 @@ def load_data(BANDS, REGIONS, EXPERIMENT_STAGE = 'Nap1', NAP_DURATION_MIN = 30, 
         session_map = pd.read_csv(GAMM_DIR / '09_presses_staged.csv')[['subname', 'session', 'session_raw']].drop_duplicates()
         stages_df = pd.read_csv(GAMM_DIR / '08_sleep_stages.csv')
 
-        Y, indices, sessions_meta, fs, ch_names = load_eeg_data(fif_files, EXPERIMENT_STAGE, session_map, stages_df, FULL_STAGE, CROP_END_PROBE, NAP_DURATION_MIN, VERBOSE, log=log)
+        # Where the bad spans of each session come from (None: the spans annotated in the fif)
+        spans_fn = {'autoreject': lambda sub, raw: autoreject_spans(sub, raw, tag_win),
+                    'rare_state': lambda sub, raw: rare_state_spans(sub, raw, tag_win)}.get(PREPROC_METHOD)
+        Y, indices, sessions_meta, fs, ch_names = load_eeg_data(fif_files, EXPERIMENT_STAGE, session_map, stages_df, FULL_STAGE, CROP_END_PROBE, NAP_DURATION_MIN, VERBOSE, log=log, spans_fn=spans_fn)
 
         if VERBOSE:
             print(f'Y shape: {Y.shape}  (n_samples_total x n_channels)')
