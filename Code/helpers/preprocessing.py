@@ -45,7 +45,7 @@ CHANNEL_TYPES = {
 HIGH_BAD_THRESHOLD = 0.30  # fraction of bad EEG channels above which the whole recording is discarded -> Discards TT003
 
 # Bad time spans: samples where more than BAD_SPAN_CH_FRACTION of the EEG channels exceed +-BAD_SPAN_AMP_UV
-BAD_SPAN_AMP_UV = 250.0
+BAD_SPAN_AMP_UV = 150.0
 BAD_SPAN_CH_FRACTION = 0.10
 BAD_SPAN_PAD_S = 1.0   # margin added on each side of a detected span
 BAD_SPAN_LABEL = "BAD_segment"
@@ -54,7 +54,7 @@ BAD_SPAN_LABEL = "BAD_segment"
 ICA_SUFFIX = "_ica.fif"
 # False: the ocular components are kept. The analysed Nap1 windows are recorded with the eyes closed, and the slow eye
 # movements of sleep onset are part of what is studied. Also applied to the saved ICAs, whose files are left unchanged
-ICA_REMOVE_OCULAR = True
+ICA_REMOVE_OCULAR = False
 if ICA_REMOVE_OCULAR: PREPROC_SUFFIX = "_preprocessed_ica.fif"  # to avoid confusion with the ICA-removed version
 ICA_N_COMPONENTS = 30
 ICA_L_FREQ = 1.0 # high-pass filtering before ICA
