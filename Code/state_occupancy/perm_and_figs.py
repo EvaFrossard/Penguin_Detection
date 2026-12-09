@@ -115,11 +115,11 @@ for ax, w in zip(axes, ['[-15,0]', '[-5,0]']):
     for sp in ['top', 'right', 'left']:
         ax.spines[sp].set_visible(False)
     ax.tick_params(left=False)
-    ax.set_title(f'Window {w} s)', loc='left', fontsize=10, color=INK, pad=8)
+    ax.set_title(f'Window {w} s, mean over {len(Tw["subjects"])} subjects', loc='left', fontsize=10, color=INK, pad=8)
 axes[0].set_ylabel('Occupancy (%)')
 handles, labels = axes[0].get_legend_handles_labels()
 fig.legend(handles, labels, frameon=False, loc='upper left', ncol=3, fontsize=9, bbox_to_anchor=(0.01, 0.97))
-fig.text(0.01, 0.99, f'State occupancy before the press, isolated events (mean over {len(T["subjects"])} subjects)', fontsize=12, fontweight='bold', va='top')
+fig.text(0.01, 0.99, f'State occupancy before the press, isolated events', fontsize=12, fontweight='bold', va='top')
 fig.tight_layout(rect=[0, 0, 1, 0.88])
 fig.savefig(OUT / 'fig2_mean_occupancy_by_class.png', dpi=160)
 print('figures written')
