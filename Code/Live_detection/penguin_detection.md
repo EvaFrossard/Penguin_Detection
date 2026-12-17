@@ -34,6 +34,7 @@ The trigger markers sent by the MATLAB task are read from the `.vmrk` file (`loa
 ```text
 Code/Live_detection/
   detection.ipynb               # offline detection: tuning, plots, CSV export
+  detection_phileine.py         # offline detection of one subject with the current parameters, CSV export (no notebook needed)
   scoring_comparison.ipynb      # confusion matrices of the automatic events against the manual scoring
   parameter_grid_search.ipynb   # grid search of the detector parameters, offline and with the live channel selection
   grid_search.py                # fast detector (numba) and metrics used by parameter_grid_search.ipynb
@@ -43,8 +44,9 @@ Code/Live_detection/
   rda_client.py                 # minimal client for BrainVision Recorder's RDA stream
   script_TickToz_Eva_new_GUI.m  # MATLAB time-production task: reads the flag files of live_detect/sub<ID>/, writes auto_detections/
   script_TickToz_Eva.m          # earlier version of the task: reads resp_flag.txt / reset_flag.txt directly in live_detect/ (no subject folder, no activity flag), not compatible with live_detection.py --subject
-  Scoring_Pingouin_Claude_V4.py # Ilona's GUI to visualise the channels and the events
-  penguin_detection.md
+  Scoring_Pingouin_Claude_V4.py # Ilona's GUI to visualise the channels and the events (has been modified to show the automatically detected presses)
+  penguin_detection.md          # this file: full description of the detection
+  README_Phileine.md            # short how-to: which file to run, offline and live, and troubleshooting
 
 <DATA_ROOT>/
   TT001/TT001.vhdr, .eeg, .vmrk # raw recording of each subject
@@ -54,7 +56,7 @@ Code/Live_detection/
     TT001_Phi_events.csv        # manual scoring read by the comparison and the grid search
     TT001_auto_presses.csv      # automatic detections, all candidates (offline export)
     TT001_events_auto.csv       # automatic events, confirmed and merged (offline export)
-    TT001_events_auto_selected.csv  # same, for the channels selected after Nap 1 (offline export)
+    TT001_events_auto_selected.csv  # same, for the channels selected after Nap 1 (earlier offline export, see Outputs)
     ...
 
 <OUTPUT_DIR>/                   # Outputs/press_detector, not in git
@@ -96,25 +98,27 @@ So the threshold drops when the participant stops pressing (weaker presses when 
 
 
 ## Parameters
-The offline values are notebook globals in [detection.ipynb](detection.ipynb). The live values are `RESPONSE_PARAMS` / `RESET_PARAMS` at the top of [live_detection.py](live_detection.py). Both use the same values:
+There are two sets of values:
+- **Current** (grid-search optimum, "best accuracy", see [parameter_grid_search.ipynb](#parameter_grid_searchipynb)): `RESPONSE_PARAMS` / `RESET_PARAMS` at the top of [live_detection.py](live_detection.py) and [detection_phileine.py](detection_phileine.py), and `response_params` / `reset_params` in the "Channel selection" section of [detection.ipynb](detection.ipynb). These three copies are kept in sync by hand.
+- **Initial** (tuned by eye): the notebook globals of [detection.ipynb](detection.ipynb), still used by its exploration and "Create csv" sections, and the fixed values of the grid search.
 
-| Parameter | Meaning | Value |
-|---|---|---|
-| `BASELINE_WINDOW_S` | Trailing window (s) of the rolling baseline | 600 |
-| `K_HIGH` | Multiplier of `sigma` for the high (onset) threshold, high to limit false positives | 28 |
-| `K_LOW` | Multiplier of `sigma` for the low (offset) threshold, low because the force drops below the baseline after most presses | 5 |
-| `MIN_DURATION` | Minimum time (s) above the low threshold for a candidate to be confirmed | 0.15 |
-| `MAX_DURATION` | Maximum time (s) above the low threshold before a press is flagged rejected | 3.5 |
-| `REFRACTORY` | Time (s) after a press during which no new one can start | 0 |
-| `FLOOR_MAX` | Starting and maximum value of the adaptive floor, restored at every session start | 150 |
-| `FLOOR_MIN` | Minimum value of the adaptive floor | 10 (Response), 110 (Reset) |
-| `QUIET_S` | Time (s) without a confirmed press before the floor decays | 60 |
-| `DECAY_RATE` | Factor applied to the floor every `QUIET_S` of silence | 0.9 |
-| `RISE_FRAC` | Fraction of `peak_amp` the floor moves toward after a confirmed press | 0.5 |
-| `RISE_ALPHA` | Smoothing of that rise (closer to 1 = slower) | 0.7 |
-| merge gap | Presses whose onset is at most this many seconds after the previous one are merged | 5 |
+| Parameter | Meaning | Current: Response | Current: Reset | Initial |
+|---|---|---|---|---|
+| `BASELINE_WINDOW_S` | Trailing window (s) of the rolling baseline | 600 | 600 | 600 |
+| `K_HIGH` | Multiplier of `sigma` for the high (onset) threshold, high to limit false positives | 21 | 28 | 28 |
+| `K_LOW` | Multiplier of `sigma` for the low (offset) threshold, low because the force drops below the baseline after most presses | 3 | 3 | 5 |
+| `MIN_DURATION` | Minimum time (s) above the low threshold for a candidate to be confirmed | 0.10 | 0.10 | 0.15 |
+| `MAX_DURATION` | Maximum time (s) above the low threshold before a press is flagged rejected | 3.5 | 2.5 | 3.5 |
+| `REFRACTORY` | Time (s) after a press during which no new one can start | 0 | 0 | 0 |
+| `FLOOR_MAX` | Starting and maximum value of the adaptive floor, restored at every session start | 100 | 100 | 150 |
+| `FLOOR_MIN` | Minimum value of the adaptive floor | 10 | 110 | 10 (Response), 110 (Reset) |
+| `QUIET_S` | Time (s) without a confirmed press before the floor decays | 60 | 60 | 60 |
+| `DECAY_RATE` | Factor applied to the floor every `QUIET_S` of silence | 0.9 | 0.9 | 0.9 |
+| `RISE_FRAC` | Fraction of `peak_amp` the floor moves toward after a confirmed press | 0.5 | 0.5 | 0.5 |
+| `RISE_ALPHA` | Smoothing of that rise (closer to 1 = slower) | 0.7 | 0.7 | 0.7 |
+| merge gap | Presses whose onset is at most this many seconds after the previous one are merged | 5 | 5 | 5 |
 
-The Reset channel uses `FLOOR_MIN + 100` to reduce false positives: in the notebook this is the `incr` added to the second channel of `channels_of_interest`.
+The Reset channel uses `FLOOR_MIN + 100` to reduce false positives. In the notebook's "Create csv" section this is the `incr` added to the second channel of `channels_of_interest`; elsewhere it is written directly in the Reset parameters.
 
 ## Channel selection
 The Response hand is given (`--response R|L` live, the hand of the Response channel in `Subjects.csv` offline), and the other hand gives the Reset. For each hand the channel to use is chosen from its presses:
@@ -125,20 +129,26 @@ The Response hand is given (`--response R|L` live, the hand of the Response chan
 
 The channels are independent of each other (own baseline, floor and state), so offline the detector can run on all five channels over the whole recording and keep the selected ones afterwards. The result is identical to running live.
 
-## Offline workflow ([detection.ipynb](detection.ipynb))
+## Offline workflow
+
+### [detection_phileine.py](detection_phileine.py)
+The simplest way to export the automatic events of one subject with the current parameters. Set `DATA_ROOT`, `SUBJECT`, `RESPONSE_CHANNEL` and `RESET_CHANNEL` at the top, then run `python detection_phileine.py` from this folder. It writes `{SUBJECT}_auto_presses.csv` and `{SUBJECT}_events_auto.csv` (pre-session events already removed). See [README_Phileine.md](README_Phileine.md).
+
+### [detection.ipynb](detection.ipynb)
+Exploration notebook, with the initial parameters (see [Parameters](#parameters)) except in step 6.
 1. Set `DATA_ROOT`, `SUBJECT`, `CHANNEL` and the parameters.
 2. Load the channel, the session starts and the exclusion windows, then compute the baseline.
 3. Run `detect_presses` and check the result with `plot_channel`. It draws the signal, baseline, thresholds and automatic presses (green = accepted, grey = rejected), and optionally the manual presses.
 4. "Create csv": run the detector on both channels of interest of `SUBJECT` (from `Subjects.csv`) and write the outputs below.
 5. Remove the events detected before the first session start (`pre-session`) from `{SUBJECT}_events_auto.csv`.
-6. "Channel selection": run the detector on the five force channels, select one per hand (`select_channels`), compare with `Subjects.csv`, and write `{SUBJECT}_events_auto_selected.csv`.
+6. "Channel selection": with the current parameters, run the detector on the five force channels, select one per hand (`select_channels`) and compare with `Subjects.csv`.
 
 ### Outputs
-Both CSVs are written to `<DATA_ROOT>/Scoring_Pingouin/`, where [Scoring_Pingouin_Claude_V4.py](Scoring_Pingouin_Claude_V4.py) reads them:
+The CSVs are written to `<DATA_ROOT>/Scoring_Pingouin/`, where [Scoring_Pingouin_Claude_V4.py](Scoring_Pingouin_Claude_V4.py) reads them:
 
 - **`{SUBJECT}_auto_presses.csv`**: one row per candidate press (confirmed and rejected) on both channels. Columns `channel`, `onset_absolute`, `offset_absolute`, `peak_amp`, `rejected`. Shown as the pink "AUTO" overlay in the GUI (key `d` / button `[3] AUTO`).
 - **`{SUBJECT}_events_auto.csv`**: confirmed presses only. Presses whose onset is at most 5 s after the previous one are merged by `merge_close_events` into one event, from the first onset to the last offset (repeated triggers of one squeeze). Columns `subject`, `session` (`Session N` as in the manual export, from `label_sessions`), `event` (`Response`/`Reset`), `channel`, `onset_s`, `offset_s`, `duration_s`. Same format as the manual `{SUBJECT}_events.csv`, so the two can be compared.
-- **`{SUBJECT}_events_auto_selected.csv`**: same columns as `{SUBJECT}_events_auto.csv`, but only the presses of the two selected channels (see [Channel selection](#channel-selection)), instead of the channels listed in `Subjects.csv`.
+- **`{SUBJECT}_events_auto_selected.csv`**: same columns as `{SUBJECT}_events_auto.csv`, but only the presses of the two selected channels (see [Channel selection](#channel-selection)), instead of the channels listed in `Subjects.csv`. Read by `scoring_comparison.ipynb`. The current "Channel selection" section of the notebook no longer writes it, so the existing files come from an earlier version of that cell.
 
 ## Evaluation against the manual scoring
 Two notebooks compare the automatic events with the manual scoring (`{SUBJECT}_Phi_events.csv`, the scored events only, not their mirrors). The rules are the same in both:
@@ -150,7 +160,7 @@ Two notebooks compare the automatic events with the manual scoring (`{SUBJECT}_P
 Two 2 × 2 matrices (Response, Reset) for the offline detection (`{SUBJECT}_events_auto.csv`, channels of `Subjects.csv`) and for the live pipeline (`{SUBJECT}_events_auto_selected.csv`, channels selected after Nap 1), plus a per-subject table of the channel chosen by hand against the channel selected. Pooled over the subjects, the channel selection changes recall and precision very little. TT010 is included, but its marker file lacks Wake1 and Nap1, so its selection is not valid; the notebook has a version without it.
 
 ### [parameter_grid_search.ipynb](parameter_grid_search.ipynb)
-Runs the offline detector on the Response and Reset channel of every subject for every combination of a parameter grid (`PARAM_GRID`, 324 sets: `k_high`, `k_low`, `floor_max`, `min_duration_s`, `max_duration_s`; the other parameters stay at their value in the table above). The Reset channel uses `floor_min + 100`.
+Runs the offline detector on the Response and Reset channel of every subject for every combination of a parameter grid (`PARAM_GRID`, 324 sets: `k_high`, `k_low`, `floor_max`, `min_duration_s`, `max_duration_s`; the other parameters stay at their initial value in the table above). The Reset channel uses `floor_min + 100`.
 - `parameter_grid_search.csv`: one row per parameter set and event type, with the parameters, accuracy, recall, precision, F1, TP, FP, FN (pooled over the subjects).
 - The confusion matrices of the best accuracy, best recall and best F1 per event type (`parameter_grid_search_confusion.png`).
 - **Live version**: with the best-accuracy parameters of each event type, all five channels are detected, the channels are selected as live (`select_channels`), and only they are compared with the manual scoring, next to the channels of `Subjects.csv` for the same subjects (`parameter_grid_search_live.csv`, `parameter_grid_search_confusion_live.png`). TT010 is left out, for the reason above.
@@ -161,14 +171,14 @@ Results (all subjects, TT010 included):
 
 | Event | Parameters | Recall | F1 | TP / FP / FN |
 |---|---|---|---|---|
-| Response | current (table above) | – | 0.968 | – |
+| Response | initial (table above) | – | 0.968 | – |
 | Response | best accuracy and F1: `k_high` 21, `k_low` 3, `floor_max` 100, `min_duration_s` 0.10, `max_duration_s` 3.5 | 0.983 | 0.979 | 1628 / 41 / 29 |
-| Reset | current (table above, `floor_min` 110) | – | 0.926 | – |
+| Reset | initial (table above, `floor_min` 110) | – | 0.926 | – |
 | Reset | best accuracy and F1: `k_high` 28, `k_low` 3, `floor_max` 100, `min_duration_s` 0.10, `max_duration_s` 2.5 | 0.920 | 0.932 | 700 / 41 / 61 |
 
-- The best sets have the smallest value of the grid for `k_low`, `floor_max` and `min_duration_s`, so the grid should be extended toward smaller values before adopting them. The gain over the current parameters is small (about 0.01 of F1 for Response, 0.006 for Reset). The parameters in the table above have not been changed.
+- The best sets have the smallest value of the grid for `k_low`, `floor_max` and `min_duration_s`, so the grid could be extended toward smaller values. The gain over the initial parameters is small (about 0.01 of F1 for Response, 0.006 for Reset). The best-accuracy sets were adopted as the current parameters (live detection, `detection_phileine.py` and the notebook's channel selection); the notebook globals still hold the initial ones.
 - With the best parameters, the live channel selection costs about 0.003 of F1 for Response (0.979 → 0.976) and 0.004 for Reset (0.931 → 0.927), on the subjects without TT010.
-- The saved `TT001_events_auto.csv` contains 4 Reset events that the current parameters do not reproduce, so it was probably exported with older settings.
+- The saved `TT001_events_auto.csv` contains 4 Reset events that the initial parameters do not reproduce, so it was probably exported with older settings.
 
 ## Live detection
 ```text
@@ -222,11 +232,12 @@ py -3.11 live_detection.py --subject TT015 --resp-channel "Left Thumb" --reset-c
 | `--host`, `--port` | `localhost`, `51244` (PC running Recorder) |
 | `--flag-dir` | `C:\Users\MATLAB.PSL5216024\Documents\TickToz_IloSara\live_detect`: the `live_detect` folder under `main_path` in MATLAB (the `sub<ID>` folder is added automatically) |
 | `--log-dir` | `<flag-dir>/sub<ID>/logs` (if given, `sub<ID>` is added to it too) |
+| `--stop-after` | `5`: the script closes its logs and stops when this real session (counted from the start of the run) ends, i.e. at the end of Wake 2. Lower it if the script was restarted mid-experiment (e.g. `4` if restarted before Nap 2); `0` never stops |
 
 Before the experiment:
 1. Enable RDA in Recorder (Configuration > Preferences > Remote Data Access).
 2. Start `live_detection.py` **before the first session starts**, ideally before the trigger test. It must see every session start to reset the baseline at the same samples as the offline analysis.
-3. Then start the MATLAB task and type the **same subject ID** (otherwise MATLAB reads other flag files and receives nothing). `Ctrl+C` stops the script.
+3. Then start the MATLAB task and type the **same subject ID** (otherwise MATLAB reads other flag files and receives nothing). The script stops by itself at the end of Wake 2 (`--stop-after`); `Ctrl+C` stops it earlier.
 
 ### Live vs offline
 From the first session start after the script connects, the live presses are identical to the offline ones computed on the same recording, and so is the channel selection. The only differences are outside the sessions, where nothing is counted anyway:
@@ -240,9 +251,6 @@ A press is only known once it has ended (the signal is back below `lo`) and has 
 1. Enable RDA in BrainVision Recorder (Configuration -> Preferences -> Remote Data Access) and start monitoring
 2. Start `live_detection.py` with the command above. The terminal should confirm RDA connection and show that it detects all five force channels. When Nap 1 ends it prints the number of presses per channel and the channels that are kept.
 3. Start `script_TickToz_Eva_new_GUI.m`, type the same subject ID, and run the trigger test or the session as usual. Check that `SIMULATION_MODE` is `false` (otherwise no trigger reaches the EEG).
-
-### Known behaviour
-A squeeze longer than `MAX_DURATION` is rejected at the limit (`Flagged: TOO LONG`). If the signal is still above the high threshold afterwards, a new candidate starts and can be accepted as a normal press, which then also increments a flag after the selection. Offline and live behave the same.
 
 ### Output files
 ```text
